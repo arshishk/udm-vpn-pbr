@@ -1,0 +1,22 @@
+#!/bin/bash
+# Stub `mongo` for the vpn-pbr test suite — the UniFi Network application's database.
+#
+# The real gateway ships /usr/bin/mongo (the legacy shell, not mongosh) listening on
+# port 27117, with the Network config in database `ace`. The `networkconf` collection
+# holds one document per network, and listing its field names on the device confirmed
+# both of the fields the tool needs:
+#     name                     <- the label typed into the UniFi UI
+#     wireguard_interface      <- e.g. wgclt4
+#
+# It ALSO holds `x_wireguard_private_key`, which is why the tool's query projects
+# exactly two fields. This stub deliberately ignores the query text and returns only
+# the mapping, so a test cannot accidentally start depending on secrets being present.
+printf 'mongo %s\n' "$*" >> "$CALLS"
+
+# Note tunovpnc2 is absent: it is OpenVPN and has no `wireguard_interface`, so the
+# tool must fall back for it rather than showing a blank or an error.
+printf 'wgclt4\tNord US Seattle\n'
+printf 'wgclt6\tNord Brazil\n'
+printf 'wgclt7\tNord UK London\n'
+printf 'wgclt8\tNord Spare\n'
+exit 0

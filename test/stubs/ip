@@ -1,0 +1,428 @@
+#!/bin/bash
+# Stub `ip` for the vpn-pbr test suite.
+#
+# THESE FIXTURES ARE REAL OUTPUT, NOT INVENTED.
+# They are taken from the operator's UniFi Dream Machine SE running UniFi OS 5.1.26.
+# An earlier version of this file contained output the author imagined UniFi would
+# produce — numeric routing tables (`201`), a simple list of fwmark rules — and the
+# whole test suite passed against it while the tool had a real bug that only showed
+# up on the actual device. Fixtures you made up test your mental model, not the
+# system. Everything below is copied from the device, with only these changes:
+#   - a `wgclt9` interface added, to give the suite an interface that exists but has
+#     no UniFi routing policy (the "not usable yet" case);
+#   - `tlprt0` added, for the Teleport multi-server case;
+#   - every public address replaced by a documentation-range stand-in. The WAN becomes
+#     203.0.113.x (RFC 5737 TEST-NET-3) and the tunnel endpoints 198.51.100.x
+#     (TEST-NET-2), kept in separate ranges so the two roles stay visibly distinct.
+#     The real values were a VPN provider's server addresses and, in `wg`, the address
+#     the operator's own laptop dialled in from — the latter reveals where they
+#     physically were, which is personal data rather than a protocol fact. Nothing here
+#     tests an address's *value*, only its shape and which table it belongs to.
+#
+# The details that matter, and that the invented fixtures got wrong:
+#   1. TABLES ARE NAMED, NOT NUMBERED: `178.wgclt4`, `201.eth8`, `001.tunovpnc2`.
+#      Anything parsing a table id as an integer breaks here.
+#   2. `from all lookup main` sits at priority 32000, ABOVE every fwmark rule. So
+#      any destination with a route in `main` — the whole LAN — is decided before
+#      marking is consulted. LAN reachability does not depend on our exemptions.
+#   3. `main` HAS NO DEFAULT ROUTE. The WAN default lives in `201.eth8`, reached by
+#      the catch-all rule at 32766. That is the leak path when a tunnel is down.
+#   4. `iif <iface> goto <prio>` rules precede each fwmark rule, skipping it for
+#      traffic that arrived on that same interface (anti-loop). Traffic from
+#      `wgsrv1` matches none of them, so it reaches the fwmark rules normally.
+#   5. The OpenVPN client is `tunovpnc2` — not `ovpnc1`. This is what exposed the
+#      candidate-name bug.
+#   6. There is a `251.blackhole` table selected by fwmark `0x10000/0x10000` — bit
+#      16, OUTSIDE the `0x7e0000` policy field. Our masked writes must not disturb
+#      it, which is a large part of why every mark operation here carries a mask.
+# Two knobs the R6 fixes need, both modelling things the real device can do.
+#
+#   IP_RULE_PROTO=1 makes every fwmark rule carry a trailing " proto static". This
+#   is what iproute2 prints (ip/iprule.c: print_string(PRINT_ANY, "protocol",
+#   " proto %s", ...)) once FRA_PROTOCOL is set to anything other than RTPROT_KERNEL.
+#   UniFi does not set it today, which is exactly why the allowlist could carry the
+#   wrong spelling — `protocol` — undetected: no fixture and no live gateway ever
+#   produced the field, so nothing exercised that branch of the pattern.
+#
+#   IP_HIDE_FWMARK=<table> drops the fwmark rule for one table while leaving the
+#   routes untouched. That is a UniFi reprovision caught mid-flight: the tunnel is up
+#   and still has a default route, but for a moment its ip rule is not published.
+# A RUNNING WATCHDOG CANNOT HAVE ITS ENVIRONMENT CHANGED, so the knobs also read from
+# files under $STUBSTATE. That is what makes it possible to drop a tunnel WHILE a live
+# `vpn-pbr watch` is polling — and the defect these were added for (state left stale
+# after a recovery that needed no rule changes) lives entirely inside the watchdog loop,
+# so a test that drives cmd_apply directly cannot see it.
+[ -r "$STUBSTATE/hide_fwmark" ] && IP_HIDE_FWMARK=$(cat "$STUBSTATE/hide_fwmark")
+[ -r "$STUBSTATE/iface_down" ]  && IP_IFACE_DOWN=$(cat "$STUBSTATE/iface_down")
+
+rule_filter() {
+    local line
+    while IFS= read -r line; do
+        case "$line" in
+            *"lookup ${IP_HIDE_FWMARK:-__none__}") case "$line" in *fwmark*) continue ;; esac ;;
+        esac
+        if [ "${IP_RULE_PROTO:-0}" = 1 ]; then
+            case "$line" in *fwmark*) line="$line proto static" ;; esac
+        fi
+        printf '%s\n' "$line"
+    done
+}
+
+printf 'ip %s\n' "$*" >> "$CALLS"
+
+KNOWN_IFACES="lo eth8 br0 wgsrv1 tlprt0 wgclt4 wgclt5 wgclt6 wgclt7 wgclt8 wgclt9 tunovpnc2"
+
+case "$*" in
+    "-o link show")
+        cat <<'EOF'
+1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 state UNKNOWN
+2: eth8: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 state UP
+3: br0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 state UP
+10: wgsrv1: <POINTOPOINT,NOARP,UP,LOWER_UP> mtu 1420 state UNKNOWN
+11: tlprt0: <POINTOPOINT,NOARP,UP,LOWER_UP> mtu 1420 state UNKNOWN
+12: wgclt4: <POINTOPOINT,NOARP,UP,LOWER_UP> mtu 1420 state UNKNOWN
+18: wgclt5: <POINTOPOINT,NOARP,UP,LOWER_UP> mtu 1420 state UNKNOWN
+13: wgclt6: <POINTOPOINT,NOARP,UP,LOWER_UP> mtu 1420 state UNKNOWN
+14: wgclt7: <POINTOPOINT,NOARP,UP,LOWER_UP> mtu 1420 state UNKNOWN
+15: wgclt8: <POINTOPOINT,NOARP,UP,LOWER_UP> mtu 1420 state UNKNOWN
+16: wgclt9: <POINTOPOINT,NOARP,UP,LOWER_UP> mtu 1420 state UNKNOWN
+17: tunovpnc2: <POINTOPOINT,MULTICAST,NOARP,UP,LOWER_UP> mtu 1500 state UNKNOWN
+EOF
+        ;;
+    "rule show")
+        # Verbatim from the device (tabs after the priority, as iproute2 prints).
+        cat <<'EOF' | rule_filter
+0:	from all lookup local
+32000:	from all lookup main
+32500:	from all to 198.51.100.206 dport 51820 lookup 201.eth8
+32501:	from all to 198.51.100.18 dport 51820 lookup 201.eth8
+32502:	from all to 198.51.100.14 dport 51820 lookup 201.eth8
+32503:	from all to 198.51.100.103 dport 51820 lookup 201.eth8
+32504:	from all to 198.51.100.103 lookup 201.eth8
+32505:	from all iif eth8 goto 32507
+32506:	from all fwmark 0x1a0000/0x7e0000 lookup 201.eth8
+32507:	from all iif wgclt4 goto 32509
+32508:	from all fwmark 0x6a0000/0x7e0000 lookup 178.wgclt4
+32509:	from all iif wgclt6 goto 32511
+32510:	from all fwmark 0x6c0000/0x7e0000 lookup 179.wgclt6
+32511:	from all iif tunovpnc2 goto 32513
+32512:	from all fwmark 0x40000/0x7e0000 lookup 001.tunovpnc2
+32513:	from all iif wgclt7 goto 32515
+32514:	from all fwmark 0x60000/0x7e0000 lookup 002.wgclt7
+32515:	from all iif wgclt8 goto 32517
+32516:	from all fwmark 0x80000/0x7e0000 lookup 003.wgclt8
+32517:	from 203.0.113.171 lookup 201.eth8
+32518:	from 10.100.0.2 lookup 001.tunovpnc2
+32519:	from 10.5.0.10 lookup 178.wgclt4
+32520:	from 10.5.0.6 lookup 179.wgclt6
+32521:	from 10.5.0.99 lookup 002.wgclt7
+32522:	from 10.5.0.15 lookup 003.wgclt8
+32530:	from all iif wgclt5 goto 32532 [unresolved]
+32531:	from all fwmark 0xa0000/0x7e0000 lookup 177.wgclt5
+32765:	from all fwmark 0x10000/0x10000 lookup 251.blackhole
+32766:	from all lookup 201.eth8
+32767:	from all lookup default
+EOF
+        ;;
+    # vpn-pbr asks with `-o` so that a MULTIPATH default route (which iproute2 prints
+    # across continuation lines) is folded onto one line and the field scan still
+    # finds its `dev`. None of the single-path fixtures below change shape under -o,
+    # so both spellings answer identically here.
+    #
+    # IP_MULTIPATH=1 supplies the case that does. This comment used to claim the
+    # multipath shape was "exercised by the dedicated fixture further down"; there was
+    # no such fixture anywhere in the repo, and grepping for one is how that was found.
+    # A reader who trusted the comment would not have added one — leaving the `-o` and
+    # the positional field scan, which are what keeps a multipath tunnel from being
+    # reported USABLE=no, covered by nothing. That verdict is not cosmetic: it makes
+    # `use` refuse a healthy tunnel and drives a live config into degraded, which with
+    # the kill switch on costs the traveller their connectivity and with it off leaks
+    # them out of the home WAN. Shape verified against a real kernel: the continuation
+    # lines fold onto one line separated by ` \` + TAB.
+    "-4 -o route show table all"|"-4 route show table all")
+        # Verbatim from the device (public WAN address masked). The facts that matter:
+        #
+        #  - EVERY default route carries an explicit `table`, so `main` — the routes
+        #    with no table qualifier — has NO DEFAULT. That is why marking works at
+        #    all: rule 32000 (`from all lookup main`) would otherwise match every
+        #    packet and short-circuit the fwmark rules entirely. It is also why LAN
+        #    access from the tunnel is safe, since every LAN prefix IS in main.
+        #  - `proto VPN` and `proto PBR` are custom protocol names, and the defaults
+        #    carry metrics; anything parsing these lines positionally must not care.
+        #  - `blackhole default table 251.blackhole` starts with "blackhole", not
+        #    "default". Discovery must not mistake a blackhole for a usable route.
+        #  - The WAN subnet 203.0.113.0/24 is PUBLIC address space and lives in main,
+        #    so traffic from the tunnel to it bypasses the VPN by routing and is then
+        #    dropped by the leak guard. Correct, but worth knowing it exists.
+        #  - The WireGuard server subnet is 192.168.5.0/24, and there are seven VLAN
+        #    bridges. All are inside 192.168.0.0/16, so BYPASS_NETS covers them.
+        # IP_MULTIPATH=1 swaps wgclt4's single-path default for the folded multipath
+        # form a real `ip -4 -o route show` emits when a table has two nexthops. The
+        # `dev` is no longer the fourth field — it sits inside a nexthop clause — which
+        # is exactly why discovery scans positionally for the `dev` KEYWORD rather than
+        # counting fields, and why the `-o` matters at all.
+        # It REPLACES the single-path line rather than joining it: a table has one
+        # default, and emitting both would be a shape no kernel produces — which is the
+        # very sin this fixture is being corrected for.
+        if [ "${IP_MULTIPATH:-0}" = 1 ]; then
+            printf 'default table 178.wgclt4 proto VPN \\\tnexthop via 10.5.0.1 dev wgclt4 weight 1 \\\tnexthop via 10.5.0.2 dev wgclt4 weight 1\n'
+            rg_drop='^default dev wgclt4 table 178\.wgclt4 '
+        else
+            rg_drop='^$a^'          # matches nothing
+        fi
+        grep -v "$rg_drop" <<'EOF'
+default via 10.100.0.1 dev tunovpnc2 table 001.tunovpnc2 proto VPN
+default dev wgclt7 table 002.wgclt7 proto VPN scope link metric 71
+default dev wgclt8 table 003.wgclt8 proto VPN scope link metric 72
+default dev wgclt4 table 178.wgclt4 proto VPN scope link metric 68
+default dev wgclt6 table 179.wgclt6 proto VPN scope link metric 69
+default via 203.0.113.1 dev eth8 table 201.eth8 proto dhcp metric 200
+blackhole default table 251.blackhole proto PBR
+blackhole default table 177.wgclt5 proto PBR
+10.100.0.0/21 dev tunovpnc2 proto kernel scope link src 10.100.0.2
+192.168.1.0/24 dev br0 proto kernel scope link src 192.168.1.1
+192.168.2.0/24 dev br2 proto kernel scope link src 192.168.2.1
+192.168.5.0/24 dev wgsrv1 proto kernel scope link src 192.168.5.1
+192.168.10.0/24 dev br10 proto kernel scope link src 192.168.10.1
+192.168.20.0/24 dev br20 proto kernel scope link src 192.168.20.1
+192.168.30.0/24 dev br30 proto kernel scope link src 192.168.30.1
+192.168.40.0/24 dev br40 proto kernel scope link src 192.168.40.1
+192.168.50.0/24 dev br50 proto kernel scope link src 192.168.50.1
+203.0.113.0/24 dev eth8 proto kernel scope link src 203.0.113.171
+local 10.5.0.6 dev wgclt6 table local proto kernel scope host src 10.5.0.6
+local 10.5.0.10 dev wgclt4 table local proto kernel scope host src 10.5.0.10
+local 10.5.0.15 dev wgclt8 table local proto kernel scope host src 10.5.0.15
+local 10.5.0.99 dev wgclt7 table local proto kernel scope host src 10.5.0.99
+broadcast 10.100.0.0 dev tunovpnc2 table local proto kernel scope link src 10.100.0.2
+local 10.100.0.2 dev tunovpnc2 table local proto kernel scope host src 10.100.0.2
+broadcast 127.0.0.0 dev lo table local proto kernel scope link src 127.0.0.1
+local 127.0.0.1 dev lo table local proto kernel scope host src 127.0.0.1
+broadcast 192.168.1.0 dev br0 table local proto kernel scope link src 192.168.1.1
+local 192.168.1.1 dev br0 table local proto kernel scope host src 192.168.1.1
+local 192.168.1.2 dev honeypot0 table local proto kernel scope host src 192.168.1.2
+broadcast 192.168.1.255 dev br0 table local proto kernel scope link src 192.168.1.1
+broadcast 192.168.5.0 dev wgsrv1 table local proto kernel scope link src 192.168.5.1
+local 192.168.5.1 dev wgsrv1 table local proto kernel scope host src 192.168.5.1
+EOF
+        ;;
+    "-6 route show table main")
+        # TWO fixtures, because the device and the future disagree.
+        #
+        # STUB_IP6_NO_GLOBAL=1 is what the operator's gateway actually returns TODAY:
+        # nothing but fe80::/64 link-local routes across some forty interfaces, and no
+        # global prefix at all — the ISP delegates no IPv6. In that state
+        # discover_local_nets6 correctly finds nothing and BLOCK_IPV6 is a no-op,
+        # which the suite must confirm does not produce a malformed guard.
+        #
+        # The default fixture adds a delegated global prefix, which is what appears
+        # the day the ISP turns IPv6 on. That is when the guard becomes load-bearing
+        # and the LAN prefix MUST be exempted — the case whose absence was the
+        # original blanket-DROP bug. Both states are therefore tested.
+        if [ "${STUB_IP6_NO_GLOBAL:-0}" = 1 ]; then
+            cat <<'EOF'
+fe80::/64 dev switch0.1 proto kernel metric 256 pref medium
+fe80::/64 dev switch0.2 proto kernel metric 256 pref medium
+fe80::/64 dev switch0.10 proto kernel metric 256 pref medium
+fe80::/64 dev eth7 proto kernel metric 256 pref medium
+fe80::/64 dev eth10.20 proto kernel metric 256 pref medium
+fe80::/64 dev br0 proto kernel metric 256 pref medium
+fe80::/64 dev wgsrv1 proto kernel metric 256 pref medium
+EOF
+        else
+            cat <<'EOF'
+2001:db8:abcd:1::/64 dev br0 proto kernel metric 256 pref medium
+fe80::/64 dev br0 proto kernel metric 256 pref medium
+fe80::/64 dev wgsrv1 proto kernel metric 256 pref medium
+default via fe80::1 dev eth8 metric 1024 pref medium
+EOF
+        fi
+        ;;
+    "link show dev "*)
+        # NB: ${*##* } does NOT work here — for $* the pattern is applied to each
+        # positional parameter separately, so nothing is stripped. Take the last
+        # argument instead.
+        want=${@: -1}
+        # IP_IFACE_DOWN lets a test say "this interface exists but is DOWN", which is
+        # how a real tunnel looks the moment UniFi tears it down. Distinguishing that
+        # from "up but I could not read its ip rule this instant" is the whole point of
+        # tunnel_unusable(), so the suite needs to be able to produce both.
+        if [ "${IP_IFACE_DOWN:-}" = "$want" ]; then
+            echo "12: $want: <POINTOPOINT,NOARP> mtu 1420 state DOWN"
+            exit 0
+        fi
+        for k in $KNOWN_IFACES; do
+            if [ "$k" = "$want" ]; then
+                echo "12: $want: <POINTOPOINT,NOARP,UP,LOWER_UP> mtu 1420 state UNKNOWN"
+                exit 0
+            fi
+        done
+        echo "Device \"$want\" does not exist." >&2
+        exit 1
+        ;;
+    # ---- `ip route get`, emulating the kernel's fib rule walk -----------------
+    #
+    # There was no branch for this at all, so `ip route get` fell through and answered
+    # nothing — which meant the suite could assert that `status` PRINTS its two steering
+    # probes, and never once assert that either probe gives the RIGHT answer. That is a
+    # hole in exactly the wrong place: those probes are the tool's only evidence that the
+    # mark it installs actually moves a packet, i.e. the one measurement that tests the
+    # hypothesis the whole project rests on.
+    #
+    # The walk implemented here is the real one, from net/core/fib_rules.c:
+    #
+    #     if ((rule->mark ^ flowi_mark) & rule->mark_mask)  -> this rule does NOT match
+    #
+    # Note it is the RULE's own mask that is applied, so a packet carrying extra bits
+    # outside a rule's mask still matches that rule. That single fact is why
+    # UNIFI_FAILCLOSED_BIT works: 0x6b0000 still selects the tunnel (mask 0x7e0000 hides
+    # bit 16 from that comparison) while ALSO matching the blackhole rule at priority
+    # 32765 (mask 0x10000), which only becomes reachable once UniFi withdraws the
+    # tunnel's own rule — which it demonstrably does when a client is disabled.
+    #
+    # IP_HIDE_FWMARK removes a table's rule here too, so a test can model exactly that.
+    "-4 route get "*|"-4 -o route get "*)
+        rg_mark=0; rg_mark_s=0; rg_iif=""; rg_from=""; rg_prev=""
+        for rg_a in "$@"; do
+            case "$rg_prev" in
+                # Keep BOTH forms: the numeric one for the rule-match arithmetic below,
+                # and the caller's own spelling for the echo-back, because that is what
+                # the kernel prints — it repeats the mark as given, it does not
+                # re-render it.
+                mark) rg_mark=$(( rg_a )); rg_mark_s=$rg_a ;;
+                iif)  rg_iif=$rg_a ;;
+                from) rg_from=$rg_a ;;
+            esac
+            rg_prev=$rg_a
+        done
+        # The walk, in ip-rule priority order, MIRRORING the `rule show` fixture above.
+        # Keep the two in step: a stub that contradicts its own output certifies fiction.
+        #
+        # Each entry is: kind mark mask table dev src
+        #   goto <iface>  -- `from all iif <iface> goto <prio>`: skip the NEXT entry when
+        #                    the packet arrived on that interface. These are UniFi's
+        #                    anti-loop rules, and modelling them is the whole reason the
+        #                    forwarded probe passes `iif` at all. Without them the
+        #                    forwarded assertion was a restatement of the output-path one
+        #                    and could not detect the hazard the two-probe design exists
+        #                    for.
+        #   rule <m> <mask> <table> <dev> <src>
+        rg_skip=0
+        rg_hit=""
+        for rg_r in \
+            "goto eth8 - - - -" \
+            "rule 0x1a0000 0x7e0000 201.eth8 eth8 203.0.113.171" \
+            "goto wgclt4 - - - -" \
+            "rule 0x6a0000 0x7e0000 178.wgclt4 wgclt4 10.5.0.10" \
+            "goto wgclt6 - - - -" \
+            "rule 0x6c0000 0x7e0000 179.wgclt6 wgclt6 10.5.0.6" \
+            "goto tunovpnc2 - - - -" \
+            "rule 0x40000 0x7e0000 001.tunovpnc2 tunovpnc2 10.100.0.2" \
+            "goto wgclt7 - - - -" \
+            "rule 0x60000 0x7e0000 002.wgclt7 wgclt7 10.5.0.99" \
+            "goto wgclt8 - - - -" \
+            "rule 0x80000 0x7e0000 003.wgclt8 wgclt8 10.5.0.15" \
+            "goto-unresolved wgclt5 - - - -" \
+            "rule 0xa0000 0x7e0000 177.wgclt5 - -" \
+            "rule 0x10000 0x10000 251.blackhole - -" \
+            "rule 0x0 0x0 201.eth8 eth8 203.0.113.171"
+        do
+            set -- $rg_r
+            # AN UNRESOLVED GOTO DOES NOTHING — it does not jump, and it does not stop
+            # the walk. `fib_rules_lookup` skips a rule whose goto target is absent
+            # (`rule->ctarget == NULL` -> `continue`), so the walk simply carries on to
+            # the NEXT rule. The fixture's `32530: from all iif wgclt5 goto 32532` has
+            # no rule at priority 32532 — every other goto here does — so on a real
+            # kernel it prints `[unresolved]` and is inert, and the walk falls straight
+            # into the wgclt5 fwmark rule below it, whose table holds only a blackhole:
+            # the answer is EINVAL. The stub used to honour it as a real jump, skip that
+            # fwmark rule, land on the WAN catch-all and report a clean `dev eth8` —
+            # inverting "failing closed" and "leaking", the one distinction this tool
+            # exists to get right. Verified against a real kernel loaded with this same
+            # fixture: `RTNETLINK answers: Invalid argument`, not `dev eth8`.
+            if [ "$1" = goto-unresolved ]; then
+                continue
+            fi
+            if [ "$1" = goto ]; then
+                # `iif <iface> goto <prio>` jumps PAST the fwmark rule that follows it.
+                [ -n "$rg_iif" ] && [ "$rg_iif" = "$2" ] && rg_skip=1
+                continue
+            fi
+            if [ "$rg_skip" = 1 ]; then rg_skip=0; continue; fi
+            # IP_HIDE_FWMARK models UniFi withdrawing ONE tunnel's fwmark rule, which is
+            # what it does when a client is disabled. It must not also remove the
+            # priority-32766 catch-all, which shares the same table name and is a
+            # different rule — dropping that made the stub emit an answer with no rule at
+            # all behind it, which no kernel can produce. Only masked (fwmark) entries
+            # are hideable, exactly as rule_filter() treats the `rule show` fixture.
+            if [ "$4" = "${IP_HIDE_FWMARK:-}" ] && [ "$3" != 0x0 ]; then continue; fi
+            if [ $(( ( $2 ^ rg_mark ) & $3 )) -eq 0 ]; then rg_hit=$rg_r; break; fi
+        done
+        set -- $rg_hit
+        # IP_TABLE_DEV=<table>:<dev> makes one table answer with a DIFFERENT egress
+        # device, which is what a stale table looks like after a tunnel flap: UniFi's
+        # rule still points the mark at 178.wgclt4, but that table's default currently
+        # leaves by eth8. It is the only shape that separates "the mark selected the
+        # tunnel's TABLE" from "the packet leaves by the tunnel" — and because the table
+        # is NAMED after the interface, a verdict that greps the whole line for the
+        # interface name cannot tell the two apart.
+        if [ -n "${IP_TABLE_DEV:-}" ] && [ "$4" = "${IP_TABLE_DEV%%:*}" ]; then
+            set -- "$1" "$2" "$3" "$4" "${IP_TABLE_DEV##*:}" "$6"
+        fi
+        # A blackhole route, and a table whose only route is a blackhole (177.wgclt5 —
+        # what UniFi leaves behind for a down client), both answer the same way.
+        if [ "$4" = 251.blackhole ] || [ "$4" = 177.wgclt5 ]; then
+            echo "RTNETLINK answers: Invalid argument" >&2
+            exit 2
+        fi
+        # `via` is driven off the route fixture above, not hard-coded to one table.
+        # Real `ip route get` prints the gateway for any route that has one, and TWO of
+        # the fixture's defaults do: the WAN (`default via 203.0.113.1 dev eth8`) and the
+        # OpenVPN client (`default via 10.100.0.1 dev tunovpnc2`). Only the WireGuard
+        # client defaults are scope-link and gateway-less. Asserting otherwise made the
+        # stub contradict a fixture sixteen lines above it.
+        rg_via=""
+        case "$4" in
+            201.eth8)      rg_via="via 203.0.113.1 " ;;
+            001.tunovpnc2) rg_via="via 10.100.0.1 " ;;
+        esac
+        # FIELDS MATCH THE DEVICE, NOT A GUESS. The two paths print DIFFERENT field
+        # sets, and the stub used to print one invented set for both: `src ... uid 0`
+        # on each, with no `mark` anywhere. The device transcript recorded in
+        # ON-DEVICE-TEST.md is the authority for the forwarded line —
+        #   1.1.1.1 from 192.168.5.2 dev wgclt4 table 178.wgclt4 mark 0x6a0000
+        # — no `src`, no `uid`, and `mark` echoed back. The output path does carry
+        # `src` and `uid`, and also echoes the mark.
+        #
+        # Nothing in vpn-pbr.sh reads these fields today (route_dev extracts only
+        # `dev`), so no assertion was wrong — but the natural next diagnostic is to
+        # prove the probe actually CARRIED the mark by reading it back, and against the
+        # old fixture that check would have been green here and read an absent field on
+        # the gateway. A fixture that emits what the device never emits is a trap with
+        # a delay fuse.
+        if [ -n "$rg_from" ]; then
+            echo "1.1.1.1 from $rg_from ${rg_via}dev $5 table $4 mark $rg_mark_s"
+        else
+            echo "1.1.1.1 ${rg_via}dev $5 table $4 src $6 mark $rg_mark_s uid 0"
+        fi
+        ;;
+    "-4 -o addr show dev "*)
+        want=${@: -1}
+        case "$want" in
+            wgclt4)    echo "12: wgclt4    inet 10.5.0.10/32 scope global wgclt4\\       valid_lft forever" ;;
+            wgclt5)    echo "18: wgclt5    inet 10.5.0.77/32 scope global wgclt5\\       valid_lft forever" ;;
+            wgclt6)    echo "13: wgclt6    inet 10.5.0.6/32 scope global wgclt6\\       valid_lft forever" ;;
+            wgclt7)    echo "14: wgclt7    inet 10.5.0.99/32 scope global wgclt7\\       valid_lft forever" ;;
+            wgclt8)    echo "15: wgclt8    inet 10.5.0.15/32 scope global wgclt8\\       valid_lft forever" ;;
+            tunovpnc2) echo "17: tunovpnc2 inet 10.100.0.2/24 scope global tunovpnc2\\       valid_lft forever" ;;
+            # 192.168.5.1, matching this file's own route fixtures and the real device.
+            # It said 192.168.3.1 for several rounds — a fixture disagreeing with itself,
+            # which matters because cmd_status's forwarded-path probe derives the source
+            # address it tests with from exactly this output. A probe built from an
+            # address that is not on the interface proves nothing about the real path.
+            wgsrv1)    echo "10: wgsrv1    inet 192.168.5.1/24 scope global wgsrv1\\       valid_lft forever" ;;
+            eth8)      echo "2: eth8       inet 203.0.113.171/24 scope global eth8\\       valid_lft forever" ;;
+        esac
+        exit 0
+        ;;
+esac
+exit 0

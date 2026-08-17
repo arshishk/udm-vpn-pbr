@@ -1,0 +1,92 @@
+#!/bin/bash
+# Stub `wg` for the vpn-pbr test suite. The OUTPUT SHAPE, the interface names and the
+# structure of the mapping below were all captured from a real UDM SE (UniFi OS
+# 5.1.26) — that is what makes this fixture worth having. The addresses and public keys
+# are synthetic stand-ins: documentation-range addresses (RFC 5737/RFC 3849 style) and
+# obviously-fake base64 of the right length.
+#
+# WHY THEY ARE SYNTHETIC, since a fixture's value comes from being real. Two of the
+# captured values were personal data rather than protocol facts. The peer endpoint on
+# `wgsrv1` is the public address the operator's own laptop dialled in FROM, which
+# reveals where they physically were. The public keys are stable identifiers for their
+# gateway and each of their devices; they are not credentials — nobody can authenticate
+# with a public key — but they let an observer correlate a captured handshake with this
+# repository. Neither fact is one this suite tests, so nothing is lost by replacing
+# them, and both were briefly published before that was noticed.
+#
+# What was deliberately NOT sanitised away: the SHARING STRUCTURE, because the tool's
+# behaviour depends on it. One key shared across several tunnels, another unique to one,
+# a server peer distinct from all of them — that is the whole reason the endpoint is the
+# only usable discriminator.
+#
+# THE MAPPING WAS NOT GUESSABLE. An earlier version of this stub invented which
+# endpoint belonged to which interface and got all three of wgclt6/7/8 wrong. The
+# real mapping, cross-checked against the `to <addr> dport 51820` rules at ip-rule
+# priorities 32500-32503:
+#     wgclt4 -> 198.51.100.103    wgclt6 -> 198.51.100.14
+#     wgclt7 -> 198.51.100.206  wgclt8 -> 198.51.100.18
+#
+# TWO KINDS OF SHARED KEY — the sharing pattern is real, the key values are not, and
+# neither kind identifies a tunnel:
+#   - Every interface reports the SAME local public key in `wg show`, because the
+#     gateway reuses one key pair for all its NordVPN clients.
+#   - The PEER key (column 2 here) is shared by wgclt4/6/8, while wgclt7 has its own.
+#   So the endpoint is the only automatic discriminator, which is why the tool
+#   reverse-DNS-looks-up endpoints rather than trying to key off anything else.
+#
+# THE OUTPUT SHAPE THAT BROKE THE PARSER: `wg show all endpoints` prints the
+# interface name ONLY on the first line of each interface's block. Subsequent peers
+# are two-field continuation lines. wgsrv1 below has five peers and demonstrates
+# this, including two that have never handshaked and print the literal "(none)".
+printf 'wg %s\n' "$*" >> "$CALLS"
+
+PEER_SHARED='dnBuLXByb3ZpZGVyLXNoYXJlZC1wZWVyLWtleQAAAAA='   # wgclt4, wgclt6, wgclt8
+PEER_WGCLT7='dnBuLXByb3ZpZGVyLXdnY2x0Ny1wZWVyAAAAAAAAAAA='
+PEER_SRV='d2dzcnYxLWZpcnN0LXBlZXItbGFwdG9wAAAAAAAAAAA='
+
+case "$*" in
+    "show all endpoints")
+        printf 'wgsrv1\t%s\t192.0.2.9:43540\n' "$PEER_SRV"
+        printf '%s\t(none)\n' 'd2dzcnYxLXBlZXItbmV2ZXItaGFuZHNoYWtlZC1hAAA='
+        printf '%s\t(none)\n' 'd2dzcnYxLXBlZXItbmV2ZXItaGFuZHNoYWtlZC1iAAA='
+        printf '%s\t192.0.2.9:48646\n' 'd2dzcnYxLXBlZXItcGhvbmUAAAAAAAAAAAAAAAAAAAA='
+        printf '%s\t192.0.2.9:54901\n' 'd2dzcnYxLXBlZXItdGFibGV0AAAAAAAAAAAAAAAAAAA='
+        printf 'wgclt4\t%s\t198.51.100.103:51820\n' "$PEER_SHARED"
+        printf 'wgclt5\t%s\t(none)\n' "$PEER_SHARED"
+        printf 'wgclt6\t%s\t198.51.100.14:51820\n' "$PEER_SHARED"
+        printf 'wgclt8\t%s\t198.51.100.18:51820\n' "$PEER_SHARED"
+        # wgclt7 is ABSENT from this snapshot on purpose, so the per-interface
+        # fallbacks below are exercised rather than left dead.
+        ;;
+    "show "*" endpoints")
+        set -- $*
+        case "$2" in
+            wgclt5) printf '%s\t%s\n' "$PEER_SHARED" '198.51.100.104:51820' ;;
+            *)      exit 0 ;;
+        esac
+        ;;
+    "show "*)
+        # The human-readable dump, in the shape observed on the device: a two-space
+        # indented "endpoint:" beneath a "peer:" line. Only wgclt7 answers here, so a
+        # test can prove this last-resort parser works.
+        set -- $*
+        case "$2" in
+            wgclt7)
+                cat <<EOF
+interface: wgclt7
+  public key: Z2F0ZXdheS13Z2NsdDctaWZhY2Uta2V5AAAAAAAAAAA=
+  private key: (hidden)
+  listening port: 40219
+
+peer: $PEER_WGCLT7
+  endpoint: 198.51.100.206:51820
+  allowed ips: 0.0.0.0/0
+  latest handshake: 34 seconds ago
+  transfer: 12.06 MiB received, 3.66 MiB sent
+EOF
+                ;;
+            *) exit 0 ;;
+        esac
+        ;;
+esac
+exit 0

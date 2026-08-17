@@ -1,0 +1,24 @@
+#!/bin/bash
+# Stub `getent` for the vpn-pbr test suite — reverse DNS only.
+#
+# Real `getent hosts <ipv4>` prints "<address> <canonical-name>" when a PTR record
+# exists and prints nothing (exit 2) when it does not. Both behaviours are modelled,
+# because the "no PTR" path is what makes the tool fall back to showing the raw
+# endpoint address rather than an empty column.
+#
+# The hostnames follow NordVPN's real convention of encoding country and server
+# number, which is the whole reason reverse DNS is more useful here than an interface
+# name: `us9876.nordvpn.com` tells you where you will appear to be.
+printf 'getent %s\n' "$*" >> "$CALLS"
+
+[ "${1:-}" = "hosts" ] || exit 2
+
+case "${2:-}" in
+    198.51.100.103)   echo "198.51.100.103 us9876.nordvpn.com" ;;   # wgclt4
+    198.51.100.104)   echo "198.51.100.104 us9877.nordvpn.com" ;;
+    198.51.100.14)    echo "198.51.100.14 br45.nordvpn.com" ;;      # wgclt6
+    198.51.100.206) echo "198.51.100.206 uk1234.nordvpn.com" ;; # wgclt7
+    198.51.100.18)    exit 2 ;;                # wgclt8: no PTR — fall back to the address
+    *)               exit 2 ;;
+esac
+exit 0

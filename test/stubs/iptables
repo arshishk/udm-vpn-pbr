@@ -1,0 +1,121 @@
+#!/bin/bash
+# Stub for iptables / ip6tables used by the vpn-pbr test suite.
+#
+# It is not a simulator of netfilter. It is a *rule bookkeeper*: it records every
+# add/insert, honours deletes and flushes, and answers -C truthfully based on what
+# has actually been added. That is exactly the surface vpn-pbr depends on, so it
+# lets us test ordering, idempotency and teardown-completeness with no root and no
+# real kernel state. Packet-forwarding behaviour is out of scope here and is
+# covered by the netns test (tier B).
+#
+# -I HONOURS POSITION 1, AND THAT IS NOT A DETAIL.
+#
+# This stub used to record -I as a plain append, with a comment explaining that
+# vpn-pbr only relied on ordering inside its OWN chains. That stopped being true, and
+# the gap hid a silent, permanent leak: UniFi reprovisions and inserts its chains at
+# FORWARD position 1, our guard jump slides to position 2 below a rule that ACCEPTs
+# the traffic, and the guard is never entered again — while every presence-based
+# check, and therefore `status`, still reported HEALTHY. A bookkeeper that cannot
+# represent "above" and "below" cannot fail on that, so it certified it instead.
+# Order in the DB file IS the order iptables-save prints, so honouring the position
+# argument is all that is required to make the ordering testable.
+BIN=$(basename "$0")
+printf '%s %s\n' "$BIN" "$*" >> "$CALLS"
+
+# FAILURE INJECTION. Real iptables exits 4 without doing anything when it cannot get
+# /run/xtables.lock, and UniFi reloads its own firewall often enough that this is an
+# ordinary event, not an exotic one. Losing exactly one command used to leave the
+# FORWARD chain with no leak guard at all while the tool reported success, so the
+# suite has to be able to reproduce a single refused command. Set STUB_FAIL_RE to an
+# extended regex matched against the whole argument list.
+if [ -n "${STUB_FAIL_RE:-}" ] && printf '%s' "$*" | grep -qE -- "$STUB_FAIL_RE"; then
+    echo "Another app is currently holding the xtables lock..." >&2
+    exit 4
+fi
+
+tbl=filter
+op=""
+chain=""
+declare -a rest=()
+args=("$@")
+n=${#args[@]}
+i=0
+while (( i < n )); do
+    a=${args[i]}
+    case "$a" in
+        -t)
+            tbl=${args[i+1]}; i=$((i+2)); continue ;;
+        -C|-N|-F|-X|-A|-I|-D|-L)
+            if [ -z "$op" ]; then
+                op=$a
+                chain=${args[i+1]:-}
+                i=$((i+2))
+                # `-I chain 1 ...` carries a position we must not treat as part of
+                # the rule specification — but we DO record it, because where a rule
+                # lands relative to UniFi's own rules is a correctness property.
+                if [ "$op" = "-I" ] && [[ "${args[i]:-}" =~ ^[0-9]+$ ]]; then pos=${args[i]}; i=$((i+1)); fi
+                continue
+            fi ;;
+        -n|-v|--line-numbers)
+            i=$((i+1)); continue ;;
+        # `-w [seconds]` is a global option that real iptables consumes before it
+        # parses the command, so it is NEVER part of the rule specification. Modelling
+        # that is not optional: leaving it in `rest` would make every stored rule read
+        # "-w 5 -i wgsrv1 ...", every -D would fail to match, and the suite would be
+        # testing a rule format the kernel never sees. The seconds argument is
+        # optional in real iptables, hence the numeric lookahead.
+        -w)
+            if [[ "${args[i+1]:-}" =~ ^[0-9]+$ ]]; then i=$((i+2)); else i=$((i+1)); fi
+            continue ;;
+    esac
+    rest+=("$a"); i=$((i+1))
+done
+
+# Canonical log used by the dry-run/execute equivalence test. Written ONLY for
+# operations that change something, so it holds exactly the mutation sequence and
+# not the read-only probes that health checking performs in both modes. It is
+# produced with bash's own %q — the SAME quoting primitive the script's argv_str()
+# uses — so the two logs are directly comparable without a second, drifting
+# formatter.
+case "$op" in
+    -N|-F|-X|-A|-I|-D)
+        { printf '%q ' "$BIN" "$@" | sed 's/ $//'; printf '\n'; } >> "${CALLS_Q:-/dev/null}" ;;
+esac
+
+DB="$STUBSTATE/${BIN}_rules_${tbl}"
+CH="$STUBSTATE/${BIN}_chain_${tbl}_${chain}"
+spec="$chain ${rest[*]}"
+touch "$DB"
+
+case "$op" in
+    -N)
+        [ -f "$CH" ] && exit 1          # real iptables fails if the chain exists
+        touch "$CH" ;;
+    -F)
+        grep -v "^$chain " "$DB" > "$DB.t" 2>/dev/null; mv -f "$DB.t" "$DB" ;;
+    -X)
+        rm -f "$CH" ;;
+    -A)
+        printf '%s\n' "$spec" >> "$DB" ;;
+    -I)
+        # `-I chain N` inserts BEFORE the Nth rule of that chain (N defaults to 1).
+        # Rules of every chain share one file, so the position is counted among the
+        # lines belonging to THIS chain, not among all lines. Modelling N>1 as a plain
+        # append — as an earlier version did — meant the suite could only ever observe
+        # the position-1 case, so a regression that inserted our jump at position 3
+        # would have looked identical to a correct one.
+        awk -v ch="$chain " -v new="$spec" -v want="${pos:-1}" '
+            index($0, ch) == 1 { seen++; if (!ins && seen == want) { print new; ins = 1 } }
+            { print }
+            END { if (!ins) print new }
+        ' "$DB" > "$DB.t" && mv -f "$DB.t" "$DB" ;;
+    -D)
+        grep -vxF "$spec" "$DB" > "$DB.t" 2>/dev/null || : ; mv -f "$DB.t" "$DB" ;;
+    -C)
+        grep -qxF "$spec" "$DB" || exit 1 ;;
+    -L)
+        case "$chain" in
+            VPNPBR_*) [ -f "$CH" ] || exit 1 ;;
+        esac ;;
+esac
+exit 0

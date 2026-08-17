@@ -1,0 +1,4 @@
+#!/bin/bash
+# Swallow syslog writes during tests; the assertions read $CALLS and stderr.
+printf 'logger %s\n' "$*" >> "$CALLS"
+exit 0

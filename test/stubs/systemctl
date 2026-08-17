@@ -1,0 +1,39 @@
+#!/bin/bash
+# Record systemd interactions instead of performing them.
+printf 'systemctl %s\n' "$*" >> "$CALLS"
+# STUB_SVC_INACTIVE=1 models "the unit is not running", which is the state of every
+# fresh install between `deploy.sh` and `vpn-pbr install`. Without this knob the stub
+# always answered `active` AND exited 0, so cmd_status's no-watchdog branch — the one
+# that tells a brand-new install what to type first — was unreachable from the suite,
+# and shipped for several rounds naming a command that cannot succeed there.
+case "${1:-}" in
+    is-active)
+        # STUB_SVC_STATE lets a test distinguish the states real systemd distinguishes.
+        # "failed" and "inactive" are not the same news: one says the watchdog crashed,
+        # the other that it was never started, and the tool used to print "inactive" for
+        # both because it discarded what systemd said and substituted its own word.
+        # HONOUR --quiet, because real systemd does: that is what the flag is for. The
+        # stub printed the state regardless, so `systemctl is-active --quiet` — which
+        # vpn-pbr calls WITHOUT redirecting stdout, in cmd_status's branch selection and
+        # in cmd_clear — injected a bare "inactive" line into output the device never
+        # produces. A fixture that emits something real systemd suppresses can hide a
+        # stray line, or manufacture one a test then asserts on.
+        q=0
+        for a in "$@"; do [ "$a" = --quiet ] && q=1; done
+        if [ "${STUB_SVC_INACTIVE:-0}" = 1 ]; then
+            [ "$q" = 1 ] || echo "${STUB_SVC_STATE:-inactive}"
+            # 3 AND 4 ARE DIFFERENT NEWS, and this stub used to answer 3 for both.
+            # Real systemd: 3 = the unit is known but not active; 4 = there is no such
+            # unit. The comment above says this knob models "every fresh install between
+            # deploy.sh and vpn-pbr install" — which is precisely the NO SUCH UNIT case,
+            # so the fixture contradicted its own stated purpose. vpn-pbr already draws
+            # that distinction by hand (`[ -f "$SERVICE" ]`), and the obvious next step
+            # is to take it from systemd's exit code instead; written against the old
+            # fixture, a `case $? in 3) ... 4) ... esac` would tell a fresh install to
+            # `systemctl start` a unit that does not exist, and stay green here.
+            [ -f "${VPN_PBR_SERVICE:-/nonexistent}" ] && exit 3
+            exit 4
+        fi
+        [ "$q" = 1 ] || echo active ;;
+esac
+exit 0

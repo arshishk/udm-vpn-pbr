@@ -1,0 +1,177 @@
+# vpn-pbr configuration — /data/vpn-pbr/config
+#
+# This file is sourced by vpn-pbr.sh as shell, so it is plain KEY=value.
+# It lives in /data, which is the only storage on a UniFi gateway that survives a
+# reboot, so this file IS the persistent record of which VPN you chose.
+#
+# You normally do not edit VPN_IFACE by hand — `vpn-pbr use <iface>` rewrites it
+# and re-applies immediately. Everything else is edited here, then `vpn-pbr apply`.
+
+# The inbound server interface(s): the ones your travelling devices arrive on.
+# Find them with:  ip -o link show | grep -E 'wgsrv|tlprt'
+#
+# ALWAYS KEEP THE QUOTES. This file is sourced as a shell script, so writing
+#     WGSRV=wgsrv1 tlprt0          <-- WRONG
+# means "run the command tlprt0 with WGSRV set for it alone": WGSRV silently stays
+# single-valued and the second interface is never covered. The quoted form makes it
+# one value containing a space, which is what the script splits on.
+WGSRV="wgsrv1"
+# To also route Teleport clients out through the VPN:
+# WGSRV="wgsrv1 tlprt0"
+
+# The outbound VPN client interface traffic should leave through.
+# Run `vpn-pbr list` to see the candidates, their tunnel addresses (match these
+# against the addresses shown in the UniFi VPN Client UI), and which ones UniFi
+# has actually built a routing policy for.
+# DELIBERATELY EMPTY. deploy.sh seeds /data/vpn-pbr/config from this file AND
+# installs the boot hook, so anything set here is what the gateway will apply by
+# itself at the next reboot — before you have chosen anything. Shipping a real
+# interface name here meant a fresh install would, unprompted, install a kill switch
+# steering traffic at whichever tunnel happened to be called wgclt4 on that gateway,
+# and drop everything that did not match. With it empty, `apply` refuses with
+# "no outbound VPN selected", which is the correct state for a gateway whose owner
+# has not chosen a tunnel yet: nothing steered, nothing dropped, nothing surprising.
+#
+# Choose one with:   vpn-pbr list     then:   vpn-pbr use <iface>
+VPN_IFACE=
+
+# Destinations that must NOT be pushed through the VPN, and that the leak guard
+# must never drop. These are the private (RFC1918) ranges — your own LAN — plus
+# multicast, which is what LAN service discovery (mDNS/Bonjour) uses.
+# Without these, connecting to the VPN while travelling would send your attempts
+# to reach 192.168.x.x out through NordVPN, and your LAN would appear dead.
+BYPASS_NETS="192.168.0.0/16 10.0.0.0/8 172.16.0.0/12 224.0.0.0/4"
+
+# The IPv6 equivalents: unique-local, link-local and multicast. Your LAN's
+# globally-routable IPv6 prefix does NOT need to be listed here — it is discovered
+# from the gateway's own connected routes, because your ISP delegates it and it can
+# change. Add a prefix here only if you have one the routing table does not show.
+BYPASS_NETS6="fc00::/7 fe80::/10 ff00::/8"
+
+# Leave empty to auto-discover the firewall mark from UniFi's own ip rules
+# (recommended — the mark is assigned by UniFi and can change).
+# Set it only to pin a specific value, e.g. MARK_OVERRIDE=0x6a0000/0x7e0000
+MARK_OVERRIDE=
+
+# 1 = if the VPN tunnel is down, DROP traffic that would otherwise escape via the
+# WAN in the clear. This is the difference between "my internet stopped" and
+# "I was silently browsing from my home IP address for three days". LAN traffic is
+# exempt, so you cannot lock yourself out of the gateway with this.
+KILLSWITCH=1
+
+# 1 = guard IPv6 arriving on the tunnel. The marking rules are IPv4 only, so
+# internet-bound IPv6 would bypass the VPN completely and leave via your home
+# connection. This drops that traffic — but NOT IPv6 to your LAN, which stays
+# reachable via BYPASS_NETS6 plus the auto-discovered local prefixes above.
+# A no-op if your tunnel never hands out IPv6 addresses.
+BLOCK_IPV6=1
+
+# 1 = clamp TCP MSS to the path MTU. Two WireGuard headers in series reduce the
+# usable payload; when ICMP is filtered, TCP cannot discover this and large
+# transfers stall. Turn this on if you see "SSH works but some HTTPS sites hang".
+MSS_CLAMP=0
+
+# How often the watchdog checks that the live rules still match this config.
+WATCH_INTERVAL=30
+
+# --- naming tunnels so you can tell them apart ------------------------------------
+#
+# `wgclt4` tells you nothing about which country you will appear to be in, and
+# interface numbers are NOT stable identities: they change when VPN clients are
+# removed and re-added. A note saying "use the tunnel at 10.5.0.6" went stale on this
+# very gateway — that address had moved to a different interface.
+#
+# 1 = `vpn-pbr list` reverse-DNS-looks-up each tunnel's WireGuard endpoint. Commercial
+# providers encode the location in the hostname (us9876.nordvpn.com), which is usually
+# more informative than any label. Set to 0 if your resolver is slow or absent.
+RESOLVE_NAMES=1
+PTR_TIMEOUT=2
+
+# Your own labels, which override anything discovered. Use these for the tunnels you
+# actually care about — they are the only names guaranteed to mean what you think.
+# One per interface, and KEEP THE QUOTES if the label contains spaces.
+# LABEL_wgclt4="Nord Seattle"
+# LABEL_wgclt6="Nord London"
+# LABEL_tunovpnc2="Nord OpenVPN fallback"
+
+# Which interface names `vpn-pbr list` considers VPN clients.
+# CANDIDATE_RE is deliberately NOT set here.
+#
+# It was, and it had drifted: this file still carried '^(wgclt|ovpnc|ovpn|tun|vti)[0-9]+$'
+# long after the script's own default gained `tunovpnc`, which a real UDM SE on 5.1.26
+# uses for its OpenVPN client. Because deploy.sh seeds the live config from this file,
+# copying it silently REVERTED that fix and hid a working tunnel from `vpn-pbr list` —
+# the exact bug the default was widened to fix.
+#
+# The lesson is general: an example config that repeats a default is a second copy of
+# that default which nobody remembers to update. Set a value here only when you want
+# something OTHER than the built-in, and let everything else come from the script.
+#
+#CANDIDATE_RE='^(wgclt|tunovpnc|ovpnc|ovpn|vti|tun)[0-9]+$'
+#
+# Whatever you set here is VALIDATED before it is used, and rejected with a warning if
+# it is unsafe — because this stopped being a display filter and became the interlock
+# described under ALLOW_NON_VPN_IFACE below. Four ways to get it wrong, all checked:
+#   * EMPTY. Beware: an empty regular expression matches EVERY string, not none. So
+#     CANDIDATE_RE='' does not disable the check, it INVERTS it — every interface on
+#     the box becomes an acceptable tunnel, including your WAN.
+#   * MALFORMED (an unbalanced bracket, say). grep then exits 2 — "I cannot answer" —
+#     on every call, which reads as a refusal, so the tool would never come up at all.
+#   * TOO PERMISSIVE, e.g. '.*'. Valid, compiles, and matches eth8.
+#   * TOO NARROW — a perfectly valid, specific pattern that does not match the tunnel
+#     you actually selected. Checking that a pattern REJECTS eth8/br0/lo proves it is
+#     not too wide; nothing in that proves it is not too narrow, and a pattern matching
+#     nothing passes it perfectly while causing a total outage, because every apply then
+#     refuses. Your own VPN_IFACE is used as the probe: if the pattern cannot match the
+#     tunnel you chose, it cannot do its job whatever else is true of it.
+# In all four cases the built-in pattern is used instead and you are told so — in the
+# log once, and in `vpn-pbr status` as a REJECTED SETTING line every time you ask. Widening
+# it deliberately (adding a prefix your firmware uses) is fine and is the intended use.
+
+# 0 = refuse to route the tunnel out an interface that does not match CANDIDATE_RE.
+#
+# This is a safety interlock, not a naming preference, and it is worth understanding
+# before you reach for it. Every other way of misconfiguring VPN_IFACE fails safely:
+# a name that does not exist leaves the kill switch dropping, so you notice at once.
+# Naming a REAL interface that is not a tunnel — your WAN, above all — used to work
+# perfectly, and that is the disaster. UniFi has a routing policy for the WAN, so
+# everything resolves; the "leak guard" is then built with the WAN as its exempt
+# interface, every packet from your travelling laptop is marked into the WAN routing
+# table, and the NAT rule rewrites its source address to your home public address.
+# One hundred per cent of your traffic leaves from home, in the clear, and every
+# diagnostic this tool offers reports HEALTHY. `vpn-pbr use eth8` is a plausible typo.
+#
+# Set this to 1 ONLY if your VPN client interface genuinely has a name CANDIDATE_RE
+# does not recognise — and prefer widening CANDIDATE_RE instead, which stays specific.
+ALLOW_NON_VPN_IFACE=0
+
+# 0 = mark packets exactly as UniFi's tunnel rule requires, and no more.
+# 1 = additionally set bit 16 (0x10000), UniFi's own "blackhole if my table is gone"
+#     selector, so a dropped tunnel fails closed at the ROUTING layer as well.
+#
+# What bit 16 does, from first principles. Your gateway has exactly one ip rule that
+# reads it:
+#
+#     32765:  from all fwmark 0x10000/0x10000 lookup 251.blackhole
+#
+# and table 251.blackhole contains a single `blackhole default` route, which discards
+# the packet. UniFi sets this bit on everything it policy-routes — its own marks are
+# 0x6b0000/0x7f0000 where the tunnel rule matches only 0x6a0000/0x7e0000 — so the bit
+# means "this packet was deliberately steered; if its table has disappeared, drop it
+# rather than quietly letting it out of the WAN".
+#
+# Why it matters here. This was confirmed on the device rather than assumed: disabling
+# a VPN client in the UI makes UniFi withdraw that tunnel's ip rules entirely. So when
+# your tunnel drops, a packet carrying our mark (bit 16 CLEAR) matches no tunnel rule,
+# falls straight past 32765, and reaches `32766: from all lookup 201.eth8` — your home
+# WAN, in the clear. Today the FORWARD leak guard is the only thing preventing that.
+# Setting this to 1 adds UniFi's blackhole underneath the guard, so a leak would have
+# to defeat two independent mechanisms rather than one.
+#
+# Why it is off by default. It changes what your packets carry, which is your decision
+# rather than something a bug-fix should do silently. Read it together with KILLSWITCH:
+# with the bit set, turning the kill switch off would no longer be enough on its own to
+# restore internet through a dead tunnel — except that a genuinely unusable tunnel makes
+# the marking be removed altogether, so no mark means no bit means no blackhole, and the
+# documented recovery still works. Understand both settings before changing either.
+UNIFI_FAILCLOSED_BIT=0

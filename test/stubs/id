@@ -1,0 +1,5 @@
+#!/bin/bash
+# vpn-pbr insists on running as root. The tests exercise the real script, so they
+# need it to believe it is root without actually being root.
+[ "${1:-}" = "-u" ] && { echo 0; exit 0; }
+echo 0
