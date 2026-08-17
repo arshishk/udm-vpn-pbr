@@ -17,7 +17,7 @@ Two different bars, and it matters which one you are standing on:
 
 | Bar | What it means | Where we are |
 |---|---|---|
-| **1. The code is correct** | 461 assertions pass; every rule we build parses under `iptables-translate`; eleven adversarial review rounds, plus seven defects that only running it on the real gateway could find | **Met** |
+| **1. The code is correct** | 461 assertions pass; every rule we build parses under `iptables-translate`; twelve adversarial review rounds, plus seven defects that only running it on the real gateway could find | **Met** |
 | **2a. The idea works** | A packet from a device outside your network actually leaves via NordVPN | **MET — 2026-08-16.** A phone on cellular, connected to `wgsrv1`, showed a NordVPN exit address while the LAN stayed reachable |
 | **2b. It fails safe** | ...and stops leaving at all when the tunnel drops | **MET — 2026-08-16.** `wgclt4` was disabled with a client connected: 392 packets DROPped, 26 rate-limited log entries, nothing leaked to the WAN, and the watchdog repaired itself when the tunnel returned |
 
@@ -863,3 +863,53 @@ how the questions were settled, not merely what the answers were.
    presence check passes in exactly this situation.
 
 **Nothing is still open.** Every phase in this document has been run on the gateway.
+
+---
+
+## The R12 build, deployed 2026-08-17
+
+Round 12 changed only what `status` *says*, never what the firewall does — ten fixes,
+every one of them in the reporting layer or in a guard that is a no-op in a healthy
+configuration. That claim was checked twice, and the second check is the one that counts.
+
+**Off-device:** the emitted command sequence was diffed between the pre-R12 release and
+the R12 build under identical fixtures. Both emit 42 commands, byte-identical.
+
+**On-device, which is the check that settles it:** after deploying,
+`--dry-run apply` printed `# already correct for wgclt4 (mark 0x6a0000/0x7e0000) — no
+commands needed`. The new code's plan agrees exactly with the rules the *old* code had
+installed, so the redeploy touched nothing. `status` reported HEALTHY, the journal held
+only the two startup lines, and `applies / reapplies` stayed at 5 / 6 — no rebuild loop.
+
+`systemctl show vpn-pbr -p ActiveEnterTimestamp` matched the journal's "watchdog service
+installed and started" to the second, which is how you know the *new* code is the code
+that is running. That check is not ceremony: `tar -x` gives the script a new inode, so a
+running watchdog will happily keep executing the old copy for months while `deploy.sh`
+prints success and `status` says HEALTHY.
+
+### The gateway settled a fixture question at the same time
+
+R12 corrected the `ip route get` stub, which had been emitting `src` and `uid` on both
+paths and omitting `mark` altogether. The forwarded shape was rebuilt from the transcript
+recorded above; the OUTPUT-path shape was *inferred*. The device confirms both, field for
+field:
+
+```
+output path:    1.1.1.1 dev wgclt4 table 178.wgclt4 src 10.5.0.10 mark 0x6a0000 uid 0
+forwarded path: 1.1.1.1 from 192.168.5.2 dev wgclt4 table 178.wgclt4 mark 0x6a0000
+```
+
+Note what differs: the forwarded answer carries **no `src` and no `uid`**, and both echo
+the mark back. The inferred half is now a capture, which matters because the whole reason
+that stub was wrong is that somebody once wrote down what they expected instead of what
+the device printed.
+
+### Mixed A/B slots are expected, not a fault
+
+`status` on this gateway shows `VPNPBR_PRE_A` alongside `VPNPBR_FWD_B`. That looks wrong
+and is not. `live_slot()` takes the chain base as an argument, so every chain family
+tracks its own live slot; the two diverge as soon as one family is rebuilt without the
+other, which is exactly what the Phase 8 displacement repair does — that defect lives
+entirely in `FORWARD`. Both chains are hooked and both are converged. Do not "fix" this
+by forcing the suffixes to agree: which slot is live is discovered per family, precisely
+so a rebuild of one cannot flush a chain the other is still jumping into.
