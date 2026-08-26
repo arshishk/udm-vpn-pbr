@@ -910,7 +910,8 @@ the device printed.
 ### Phase 9 — provoking the degraded states
 
 **Status: step 1 RUN — it found a HIGH defect, and the fix is now VERIFIED ON THE
-DEVICE (2026-08-25). Steps 2 and 3 NOT YET RUN.**
+DEVICE (2026-08-25). Step 2 and step 3a RUN AND PASSED. Step 3b RAN BUT TESTED
+NOTHING — see below; the REFUSED/MISMATCH verdicts remain unverified on hardware.**
 
 Steps 2 and 3 exercise the REFUSED and MISMATCH verdicts, which R12 rewrote and which no
 fixture can prove right about a real gateway — the same category as the defect step 1
@@ -1043,6 +1044,67 @@ rather than a contrived one. Two consequences worth acting on:
   `-A UBIOS_POSTROUTING_USER_HOOK -o wgclt+ -j MASQUERADE` matches WireGuard clients
   only — that wildcard never matches `tunovpnc1`, so nothing else is doing the source
   translation for you.
+
+#### Step 3a — RUN AND PASSED, 2026-08-25: fail-closed against an OpenVPN interface-down
+
+With the rules installed, `tunovpnc1` was disabled in the UniFi UI. `status` reported NOT
+HEALTHY, `no routing policy for tunovpnc1`, and *"The leak guard IS installed, so traffic
+is failing CLOSED"* — and the counters proved it rather than asserting it:
+
+```
+Chain VPNPBR_FWD_A
+  7       14  1102 LOG    ... prefix "vpn-pbr-leak-drop:"
+  8       51 15536 DROP
+```
+
+**Why this is not a repeat of Phase 5.** Phase 5 disabled a *WireGuard* client. WireGuard
+is connectionless, so the interface stayed up, its default route stayed in the table, and
+traffic would have black-holed even with no guard at all — the DROP was belt-and-braces.
+Here an *OpenVPN* interface went **down**: the route genuinely vanished and the marked
+packets genuinely would have fallen through UniFi's rule list to the WAN catch-all. This
+is the leak path, and it is the ordinary failure mode of an OpenVPN outbound client. 51
+packets dropped instead of leaked. `reapplies` 10 -> 11 as the watchdog noticed.
+
+#### Step 3b — RUN, BUT IT TESTED NOTHING. Read this before repeating it.
+
+The intent was to reach the REFUSED and MISMATCH verdicts — the two branches round 12
+rewrote after finding they announced "traffic is being DROPPED ... not being routed
+anywhere" over a live WAN leak. With the rules cleared and the tunnel down, `status`
+printed:
+
+```
+(no mark resolved, so there is nothing to test)
+```
+
+**The whole steering probe is inside `if [ -n "$MARK" ]`.** When UniFi withdrew the
+tunnel's `ip rule`, mark *discovery* failed, `$MARK` was empty, and the block
+short-circuited before reaching either target branch. The test could not have worked.
+
+This is worth recording as a method error, not just a mis-step. The review lens that found
+those defects reached them by pinning `MARK_OVERRIDE` in its lab, and that was read as
+incidental scaffolding when it was load-bearing: on real hardware a withdrawn tunnel takes
+the mark with it, so the *only* way to reach a "mark resolved but route wrong" state
+deliberately is to supply the mark yourself.
+
+**The corrected procedure.** `MARK_OVERRIDE` supplies the mark directly and skips
+discovery, so the probe still runs with the tunnel down:
+
+```bash
+cd /data/vpn-pbr && cp config config.bak2
+sed -i 's|^MARK_OVERRIDE=.*|MARK_OVERRIDE="<the mark status printed while healthy>"|' config
+# disable the outbound client in the UI
+./vpn-pbr.sh apply && ./vpn-pbr.sh status   # rules installed -> MISMATCH, "this is a leak"
+./vpn-pbr.sh clear && ./vpn-pbr.sh status   # nothing marking -> "nothing is marking either"
+# re-enable the client
+cp config.bak2 config && ./vpn-pbr.sh apply
+```
+
+Which branch it lands in depends on what UniFi leaves behind: MISMATCH if the mark falls
+through to the WAN catch-all, REFUSED if the tunnel's table survives holding only a
+blackhole route. Either one exercises code that fixtures alone have ever tested.
+
+**Status: the round-12 fixes to the REFUSED and MISMATCH verdicts are NOT verified on
+hardware.** Do not record them as verified until the procedure above has run.
 
 **Step 2 — the "nothing is marking" path.** Low risk, brief.
 
