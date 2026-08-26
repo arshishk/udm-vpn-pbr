@@ -111,11 +111,91 @@ runo() { "$SCRIPT" "$@" 2>>"$STDERR"; }
 conf() { printf '%s\n' "$@" > "$VPN_PBR_BASE/config"; }
 
 state_of() { sed -n "s/^$1=//p" "$VPN_PBR_BASE/state" 2>/dev/null | tail -n1; }
-db()      { cat "$STUBSTATE/iptables_rules_$1" 2>/dev/null; }
-db6()     { cat "$STUBSTATE/ip6tables_rules_$1" 2>/dev/null; }
+# `|| true` IS THE FIX FOR A FLAKE THAT MADE THIS WHOLE SUITE UNTRUSTWORTHY.
+#
+# Nearly every rule assertion is written `db <table> | grep -q '<rule>'` followed by
+# `check $?`. Read that pipeline as the shell actually runs it:
+#
+#   1. `grep -q` is defined to stop at the FIRST match. It does not read the rest of
+#      its input; it exits 0 the moment it has an answer.
+#   2. When `grep` exits, the read end of the pipe is closed. `cat` is a separate
+#      process, and a write to a pipe nobody is reading raises SIGPIPE, whose default
+#      action kills the writer. A process killed by signal N reports status 128+N, so
+#      `cat` reports 141 (128 + SIGPIPE's 13).
+#   3. Line 22 sets `-o pipefail`, which redefines a pipeline's status as the
+#      RIGHTMOST NON-ZERO status rather than the last command's. So the pipeline
+#      reports 141 — even though `grep` matched and answered 0.
+#   4. `check $?` sees 141, which is not 0, and prints FAIL.
+#
+# The result is an assertion that fails BECAUSE the rule it was looking for is
+# present: finding the rule early is exactly what makes `grep` exit early, which is
+# what kills `cat`. Whether it happens is a scheduling race between two processes, so
+# it fires at random, in whichever group happens to lose the race. Measured here at
+# ~0.5% per call; with 54 such assertions that is roughly one poisoned run in three,
+# which matches what was observed — five different assertions in five unrelated
+# groups, each failing once and passing on the next run.
+#
+# That cost real work before it was found. A surviving mutation was recorded as
+# "caught" on the strength of one such phantom failure in an unrelated group, and had
+# to be withdrawn and re-run; a green suite could not be told apart from a lucky one.
+# A test harness that reports failure at random is worse than a missing test, because
+# every genuine result it produces is now suspect too.
+#
+# `|| true` makes the reader absorb its own death: if `cat` is killed, the function
+# still returns 0, `pipefail` sees nothing non-zero on the left, and the pipeline's
+# status is `grep`'s answer — which is the only thing these assertions ever meant to
+# test. It hides no real signal, because a missing or unreadable file yields empty
+# output and the `grep` then fails on its own (both cases are asserted below).
+#
+# SCOPE, measured rather than assumed. Only these two functions needed it:
+#   * `printf ... | grep -q` (used inside vpn-pbr.sh itself): 0 failures in 3000.
+#     `printf` is a shell BUILTIN, so there is no separate process to kill and its
+#     single small write completes before `grep` can act on it.
+#   * `grep ... <<<"$out" | grep -q`: 0 in 3000, for the same reason — a here-string
+#     is already materialised, so the left-hand `grep` finishes before the right one
+#     exits.
+#   * `cat <file> | grep -q`: 16 in 3000. An external process that must be forked and
+#     executed is the one shape slow enough to still be writing when `grep` leaves.
+# vpn-pbr.sh was audited for the same shape and has none: its only piped `cat` is
+# already guarded with `|| printf ''`, and its `| head -n1` pipelines are inside
+# command substitutions whose status nothing reads.
+db()      { cat "$STUBSTATE/iptables_rules_$1" 2>/dev/null || true; }
+db6()     { cat "$STUBSTATE/ip6tables_rules_$1" 2>/dev/null || true; }
 # Chain names carry an A/B slot suffix (see the "WHY TWO SLOTS" note in vpn-pbr.sh),
 # so assertions match a regex rather than a fixed string.
 line_of() { grep -n -E -- "$1" "$CALLS" | head -n1 | cut -d: -f1; }
+
+# ---------------------------------------------------------------------------
+group "the harness itself: db() must not report its own SIGPIPE"
+# See the long note above db(). Every rule assertion in this file depends on the
+# property tested here, so it is tested FIRST: if it is broken, the several hundred
+# assertions that follow are no longer trustworthy and their results should not be
+# read as evidence of anything.
+#
+# WHY THE READER HERE IS `true` AND NOT `grep -q`.
+#
+# Reproducing the bug through `grep -q` is a RACE — about 1 call in 200 — so an
+# assertion written that way would itself be flaky, which is precisely the disease
+# and not the cure. `true` is a shell builtin that exits without ever reading the
+# pipe, so the read end is already closed before `cat` performs its first write. The
+# SIGPIPE is then certain rather than raced: measured 200/200 with the fix reverted
+# and 0/200 with it in place, at every file size tried. A regression test for a race
+# has to be built on the deterministic corner of that race, or it is not a test.
+setup
+conf 'WGSRV=wgsrv1' 'VPN_IFACE=wgclt4'
+run apply
+db filter | true
+check $? "a reader that exits early does not turn a successful read into a failure"
+db6 filter | true
+check $? "...and the same holds for the IPv6 table reader"
+# The guard must not have been bought by swallowing real failures. Both of these
+# would pass trivially if `|| true` had been written as `|| echo <something>`, or if
+# the assertion had been relaxed to ignore grep's answer.
+! db filter | grep -q 'NO_SUCH_RULE_EXISTS_ANYWHERE'
+check $? "a rule that is genuinely absent still reports absent"
+! db nosuchtable | grep -q 'VPNPBR'
+check $? "an unreadable table still reports absent rather than passing vacuously"
+teardown
 
 # ---------------------------------------------------------------------------
 group "discovery: which tunnels are usable, and with which mark"
