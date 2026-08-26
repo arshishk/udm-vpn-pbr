@@ -2952,8 +2952,12 @@ check $? "...blanking WGSRV is refused, leaving the live rules alone"
 out=$(runo status 2>/dev/null)
 ! grep -q 'leak guard IS installed' <<<"$out"
 check $? "...and status does NOT certify a guard from an empty coverage set"
-grep -q 'leak guard is NOT installed' <<<"$out"
-check $? "...it warns, which is what the evidence actually supports"
+# NOT "it warns of a leak" — that was this assertion's original form, and running the
+# fix on a real gateway showed the warning was itself false: the guard was installed and
+# passing millions of packets. See the R13 group at the end of this file. What must hold
+# is only the negative: an empty coverage set may not be certified as covered.
+grep -q 'cannot say what SHOULD be guarded' <<<"$out"
+check $? "...it reports the question as unanswerable instead"
 teardown
 
 # ---------------------------------------------------------------------------
@@ -3096,6 +3100,70 @@ check $? "is-active on a unit that does not exist exits 4, as real systemd does"
 [ "$rc" = 3 ]
 check $? "...and 3 once the unit exists but is stopped"
 unset STUB_SVC_INACTIVE
+teardown
+
+# ---------------------------------------------------------------------------
+group "R13: an empty WGSRV must not produce a FALSE ALARM either"
+# Found by running R12's own fix on the gateway. R12 stopped guard_installed() from
+# CERTIFYING a guard over an empty coverage set — correct — and status then swung to the
+# opposite error, announcing "traffic ... leaves by the normal WAN, in the clear, from
+# your home address" ten lines above its own counters, which showed the hooked guard
+# passing 2.65 million packets. It also blamed a cause that had not happened ("the guard
+# was refused or removed"; the refusal deliberately removed nothing) and prescribed
+# `vpn-pbr apply`, which refuses outright while WGSRV is empty — the same
+# name-a-remedy-that-cannot-succeed defect round 7 removed from another branch.
+#
+# "I cannot certify" is not "there is no guard". This file has now made that mistake in
+# BOTH directions, which is why the fix reads the live FORWARD chain instead of guessing.
+setup
+conf 'WGSRV=wgsrv1' 'VPN_IFACE=wgclt4' 'KILLSWITCH=1' 'BLOCK_IPV6=0'
+run apply
+conf 'WGSRV=""' 'VPN_IFACE=wgclt4' 'KILLSWITCH=1' 'BLOCK_IPV6=0'
+run apply; rc=$?
+[ "$rc" -ne 0 ]
+check $? "control: the empty WGSRV is still refused"
+db filter | grep -q 'VPNPBR_FWD'
+check $? "control: and the working guard really is still installed"
+out=$(runo status 2>/dev/null)
+! grep -q 'leaves by the normal WAN, in the clear' <<<"$out"
+check $? "status does NOT announce a WAN leak over a guard that is in force"
+! grep -q 'the guard was refused or removed' <<<"$out"
+check $? "...and does not blame a cause that did not happen"
+grep -q 'cannot say what SHOULD be guarded' <<<"$out"
+check $? "...it says the question is unanswerable, which is the honest answer"
+grep -q 'What IS guarded, read from the live FORWARD chain: .*wgsrv1' <<<"$out"
+check $? "...and reports what the live chain actually guards"
+grep -q 'still failing CLOSED' <<<"$out"
+check $? "...so the operator knows their traffic is protected right now"
+grep -q 'Fix: set WGSRV in .*THEN run: vpn-pbr apply' <<<"$out"
+check $? "...and the remedy named is one that can actually succeed, on ONE line"
+! grep -qE '^  Your config asks for KILLSWITCH=1, so this should NOT be' <<<"$out"
+check $? "...not 'run apply', which refuses while WGSRV is empty"
+teardown
+# The genuinely-unprotected case must still say so plainly. A FRESH setup, deliberately
+# not `clear` — clear sets the disable flag, which sends status down the disabled branch
+# and never reaches this text at all. (That mistake is why this comment exists.)
+setup
+conf 'WGSRV=""' 'VPN_IFACE=wgclt4' 'KILLSWITCH=1' 'BLOCK_IPV6=0'
+VPN_PBR_FROM_WATCHDOG=1 run apply
+! db filter | grep -q 'VPNPBR_FWD'
+check $? "control: nothing is installed in this state"
+out=$(runo status 2>/dev/null)
+grep -q 'no guard is installed for any interface' <<<"$out"
+check $? "with NOTHING installed and WGSRV empty, it reports the real exposure"
+grep -q 'in the clear' <<<"$out"
+check $? "...in as many words"
+teardown
+# Two smaller things the same device run exposed.
+setup
+conf 'WGSRV=""' 'VPN_IFACE=wgclt4'
+out=$(runo status 2>/dev/null)
+grep -q 'inbound server    : <none configured' <<<"$out"
+check $? "an empty WGSRV states itself instead of the line silently vanishing"
+grep -q 'no inbound interface is' <<<"$out"
+check $? "the steering probe explains there is nothing to ask about"
+! grep -q 'forwarded from <none>' <<<"$out"
+check $? "...rather than printing 'forwarded from <none>', which reads as a fault"
 teardown
 
 printf '\n%s\n' "-----------------------------------------"

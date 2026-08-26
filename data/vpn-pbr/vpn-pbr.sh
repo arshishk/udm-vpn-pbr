@@ -1776,6 +1776,19 @@ guard_installed() {
     need=""
     for s in $WGSRV; do need="$need $s"; done
     need="$need "
+    # CURRENTLY UNREACHABLE, AND KEPT ON PURPOSE — do not "clean this up".
+    # cmd_status now intercepts the empty-WGSRV case in its own branch before calling
+    # this function, so no caller reaches the refusal below. Measured, not assumed:
+    # reverting THIS line alone leaves the suite fully green (mutation 14 survived at
+    # 476/476), while reverting it together with cmd_status's branch turns 8 assertions
+    # red. The guarantee is real; it is simply held one level up now.
+    #
+    # It stays because it is the correct answer to this function's OWN question — an
+    # empty set is not "covered" — and because the alternative is a landmine: the next
+    # caller to ask guard_installed about an unconfigured gateway would get a confident
+    # "yes, guarded" for zero interfaces, which is the exact HIGH defect round 12 was
+    # written to remove. If you ever make it reachable again, write the test then.
+    #
     # Nothing configured => nothing to cover, and "covered" must NOT be the answer:
     # the walk below strikes names off a set, so an EMPTY set is vacuously satisfied
     # and would certify a guard that protects no interface at all. Test for
@@ -1798,6 +1811,26 @@ guard_installed() {
         esac
     done <<<"$(snap_of 4 filter | awk '$1 == "-A" && $2 == "FORWARD"')"
     return 1
+}
+
+# WHICH INTERFACES DOES THE LIVE FIREWALL ACTUALLY GUARD?
+#
+# guard_installed() answers "is every CONFIGURED interface covered?", which is the right
+# question for health but is unanswerable when nothing is configured — and an
+# unanswerable question must not be answered anyway. This reads the opposite direction:
+# it asks the FORWARD chain what it is guarding, with no reference to the config at all.
+#
+# It exists because of a false alarm this tool printed on a real gateway. With WGSRV
+# blanked, `apply` correctly refused and deliberately left the working rules in force —
+# and `status` then announced "traffic ... leaves by the normal WAN, in the clear, from
+# your home address" ten lines above its own counters, which showed the hooked guard
+# passing 2.65 million packets. A config file states intent; the FORWARD chain states
+# fact, and when intent is missing the fact is the only thing left worth printing.
+guarded_ifaces() {                   # -> space-separated interface list, from live rules
+    snap_of 4 filter | awk -v jump="-j ${FWD_CHAIN}_" '
+        $1 == "-A" && $2 == "FORWARD" && index($0, jump) {
+            for (i = 3; i < NF; i++) if ($i == "-i") { print $(i+1); break }
+        }' | sort -u | tr '\n' ' '
 }
 
 guard_spec() {                       # IPv4 leak guard
@@ -3387,10 +3420,17 @@ cmd_status() {
         echo "=== configuration ($CONF_SOURCE) ==="
     fi
     local s
-    for s in $WGSRV; do
-        printf '  inbound server    : %s (%s)\n' "$s" \
-            "$(iface_exists "$s" && (iface_up "$s" && echo UP || echo DOWN) || echo MISSING)"
-    done
+    # A `for` over an empty WGSRV prints NOTHING, so the line simply vanished and the
+    # config block silently lost a field — the reader has to notice an absence to learn
+    # the most important fact on the screen. State it instead.
+    case "$WGSRV" in
+        *[![:space:]]*)
+            for s in $WGSRV; do
+                printf '  inbound server    : %s (%s)\n' "$s" \
+                    "$(iface_exists "$s" && (iface_up "$s" && echo UP || echo DOWN) || echo MISSING)"
+            done ;;
+        *)  printf '  inbound server    : <none configured — nothing will be protected>\n' ;;
+    esac
     printf '  outbound VPN      : %s (%s)\n' "${VPN_IFACE:-<none>}" "$([ -n "$VPN_IFACE" ] && (iface_exists "$VPN_IFACE" && (iface_up "$VPN_IFACE" && echo UP || echo DOWN) || echo MISSING) || echo unset)"
     printf '  bypass networks   : %s\n' "$BYPASS_NETS"
     printf '  killswitch        : %s   block IPv6: %s   MSS clamp: %s\n' "$KILLSWITCH" "$BLOCK_IPV6" "$MSS_CLAMP"
@@ -3536,6 +3576,31 @@ cmd_status() {
             echo "  The firewall could not be read just now (UniFi may be reloading it),"
             echo "  so this command CANNOT say whether the leak guard is in force. Re-run"
             echo "  status in a few seconds, or check by hand:  iptables -S FORWARD"
+        elif case "$WGSRV" in *[![:space:]]*) false ;; *) true ;; esac; then
+            # NOTHING IS CONFIGURED, SO NEITHER VERDICT IS AVAILABLE — and this branch
+            # exists because printing one anyway was a false alarm in the tool's
+            # strongest words. guard_installed() must refuse to certify an empty
+            # coverage set (it would otherwise be vacuously satisfied), but "I cannot
+            # certify" is not "there is no guard", and the difference is the whole
+            # lesson this file keeps relearning in both directions.
+            local gi; gi=$(guarded_ifaces)
+            echo "  WGSRV is empty, so this command cannot say what SHOULD be guarded."
+            if [ -n "${gi// /}" ]; then
+                echo "  What IS guarded, read from the live FORWARD chain: $gi"
+                echo "  Those rules are still in force — the refusal above removed nothing,"
+                echo "  so traffic on those interfaces is still failing CLOSED."
+            else
+                echo "  And no guard is installed for any interface, so traffic from your"
+                echo "  VPN clients leaves by the normal WAN, in the clear."
+            fi
+            # NAME A REMEDY THAT CAN ACTUALLY SUCCEED. `apply` refuses outright while
+            # WGSRV is empty, so telling the operator to run it is a loop, not a fix —
+            # the same defect round 7 removed from the no-watchdog branch.
+            # One line, not two. A remedy split across a line break is a remedy a
+            # reader can act on half of, and it is also the shape that let an earlier
+            # round ship an assertion which passed against broken output because each
+            # half matched separately.
+            echo "  Fix: set WGSRV in $CONF (e.g. WGSRV=\"wgsrv1\"), THEN run: vpn-pbr apply"
         elif guard_installed; then
             echo "  The leak guard IS installed, so traffic is failing CLOSED (dropped)"
             echo "  rather than escaping to the WAN while this persists."
@@ -3722,8 +3787,18 @@ cmd_status() {
         if [ -n "${fwd:-}" ]; then
             printf '  forwarded from %s (input path): %s\n' "$srv" "$fwd"
         elif [ -z "$src" ]; then
-            printf '  forwarded from %s (input path): could not be tested\n' "${srv:-<none>}"
-            printf '  (needs an address on %s; the output-path answer alone cannot see\n' "${srv:-that interface}"
+            # "forwarded from <none>" reads like a fault in the probe. When there is no
+            # inbound interface configured at all, the probe did not fail — there was
+            # nothing to ask about, which is a different sentence.
+            if [ -z "$srv" ]; then
+                printf '  forwarded (input path): not tested — no inbound interface is\n'
+                printf '  configured, so there is no traffic of this kind to ask about.\n'
+                printf '  (the output-path answer above describes the gateway%s own traffic)\n' "'s"
+                echo "  logs: journalctl -t vpn-pbr --no-pager | tail -40"
+                return 0
+            fi
+            printf '  forwarded from %s (input path): could not be tested\n' "$srv"
+            printf '  (needs an address on %s; the output-path answer alone cannot see\n' "$srv"
             printf "  UniFi's 'iif ... goto' rules, so treat the answer above as partial)\n"
         else
             # THE PROBE RAN AND THE KERNEL REFUSED, which is a completely different fact

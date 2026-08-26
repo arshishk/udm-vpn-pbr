@@ -47,7 +47,7 @@ watchdog interval.
 
 Beyond that gateway it is untested. Other UniFi hardware and firmware versions should
 work — nothing here is UDM-SE-specific — but nobody has confirmed it. The test suite
-(461 assertions, no gateway required) covers the decision-making; it cannot tell you
+(476 assertions, no gateway required) covers the decision-making; it cannot tell you
 your firmware lays out its firewall the way this one does. Run the runbook.
 
 ## Quick start
@@ -527,7 +527,7 @@ you. Selecting it is refused (§2.2).
 Run on any Linux machine — no root, no gateway:
 
 ```bash
-./test/run-tests.sh          # 461 assertions
+./test/run-tests.sh          # 476 assertions
 ./test/show-rules.sh         # preview against a stubbed gateway, mutating nothing
 ```
 

@@ -17,7 +17,7 @@ Two different bars, and it matters which one you are standing on:
 
 | Bar | What it means | Where we are |
 |---|---|---|
-| **1. The code is correct** | 461 assertions pass; every rule we build parses under `iptables-translate`; twelve adversarial review rounds, plus seven defects that only running it on the real gateway could find | **Met** |
+| **1. The code is correct** | 476 assertions pass; every rule we build parses under `iptables-translate`; thirteen adversarial review rounds, plus seven defects that only running it on the real gateway could find | **Met** |
 | **2a. The idea works** | A packet from a device outside your network actually leaves via NordVPN | **MET — 2026-08-16.** A phone on cellular, connected to `wgsrv1`, showed a NordVPN exit address while the LAN stayed reachable |
 | **2b. It fails safe** | ...and stops leaving at all when the tunnel drops | **MET — 2026-08-16.** `wgclt4` was disabled with a client connected: 392 packets DROPped, 26 rate-limited log entries, nothing leaked to the WAN, and the watchdog repaired itself when the tunnel returned |
 
@@ -862,7 +862,9 @@ how the questions were settled, not merely what the answers were.
    `guard_installed()` walks `FORWARD` in order rather than grepping for the jump: a
    presence check passes in exactly this situation.
 
-**Nothing is still open.** Every phase in this document has been run on the gateway.
+**Phases 0–8 are complete.** Every one has been run on the gateway. **Phase 9, below, is
+partly outstanding** — its first step has been run and found a defect; its second and
+third have not.
 
 ---
 
@@ -903,6 +905,117 @@ Note what differs: the forwarded answer carries **no `src` and no `uid`**, and b
 the mark back. The inferred half is now a capture, which matters because the whole reason
 that stub was wrong is that somebody once wrote down what they expected instead of what
 the device printed.
+
+### Phase 9 — provoking the degraded states
+
+**Status: step 1 RUN and it found a HIGH defect. Steps 2 and 3 NOT YET RUN.**
+
+Steps 2 and 3 exercise the REFUSED and MISMATCH verdicts, which R12 rewrote and which no
+fixture can prove right about a real gateway — the same category as the defect step 1
+found. They are written out at the end of this phase.
+
+#### Step 1 — an empty WGSRV, and what it found
+
+R12 changed ten things about what `status` says in states the gateway is not normally in.
+Convergence proves none of it broke the firewall; it proves nothing about whether the new
+sentences are *true*. So the states were provoked deliberately. The first one took about
+ten seconds and found a HIGH defect in R12's own fix.
+
+**The test.** Blank `WGSRV`, run `apply` (which must refuse and leave the live rules
+alone), then read `status`:
+
+```bash
+cd /data/vpn-pbr && cp config config.bak
+sed -i 's/^WGSRV=.*/WGSRV=""/' config
+./vpn-pbr.sh apply          # refuses, removes nothing
+./vpn-pbr.sh status
+cp config.bak config && ./vpn-pbr.sh apply
+```
+
+**What it printed, and why every line of it was wrong.** R12 had stopped
+`guard_installed()` from *certifying* a guard over an empty coverage set — correct, and
+the fix that round was written for. `status` then swung to the opposite error:
+
+```
+WARNING: the leak guard is NOT installed, so traffic from your VPN
+clients is NOT protected right now — it leaves by the normal WAN, in
+the clear, from your home address.
+Your config asks for KILLSWITCH=1, so this should NOT be
+happening: the guard was refused or removed. Run: vpn-pbr apply
+```
+
+Ten lines further down, the same command's own counters section printed
+`Chain VPNPBR_FWD_B (1 references)` with **2.65 million packets** through its RETURN to
+`wgclt4` and 0 through its DROP. The guard was installed, hooked, and working.
+
+Three distinct faults, in ascending order of harm:
+
+1. **The claim was false** — and false in the loudest words the tool owns, self-contradicted
+   on the same screen.
+2. **The cause was invented.** "The guard was refused or removed": the refusal
+   deliberately removed nothing, and says so in its own output one line earlier.
+3. **The remedy could not work.** `vpn-pbr apply` refuses outright while `WGSRV` is empty,
+   so the instruction is a loop. This is precisely the defect round 7 removed from the
+   no-watchdog branch — *never promise a repair that cannot happen* — reintroduced in a
+   different branch five rounds later.
+
+**The lesson, which is the one this project keeps paying for.** "I cannot certify" is not
+"there is no guard". R12 fixed a false *reassurance* and created a false *alarm*, because
+both come from the same root: answering a question the available evidence does not settle.
+A false alarm is the safer of the two — it makes you look, and looking reveals the truth,
+whereas false reassurance makes you stop looking — but "safer error" is not "correct".
+
+**The fix reads the firewall instead of guessing.** A new `guarded_ifaces()` asks the live
+`FORWARD` chain what it is guarding, with no reference to the config at all — the opposite
+direction from `guard_installed()`. When intent is missing, fact is the only thing left
+worth printing:
+
+```
+WGSRV is empty, so this command cannot say what SHOULD be guarded.
+What IS guarded, read from the live FORWARD chain: wgsrv1
+Those rules are still in force — the refusal above removed nothing,
+so traffic on those interfaces is still failing CLOSED.
+Fix: set WGSRV in /data/vpn-pbr/config (e.g. WGSRV="wgsrv1"), THEN run: vpn-pbr apply
+```
+
+Two smaller faults surfaced in the same output and are fixed with it. The configuration
+block *silently omitted* its `inbound server` line, because a `for` loop over an empty
+`WGSRV` prints nothing — the reader had to notice an absence to learn the most important
+fact on the screen. And the steering probe said `forwarded from <none>`, which reads as a
+broken probe rather than "there is no inbound interface, so there is nothing to ask
+about".
+
+**A consequence worth recording for whoever edits this next.** Because `cmd_status` now
+intercepts the empty-`WGSRV` case *before* reaching `guard_installed()`, that function's
+own empty-set refusal is no longer reachable from `status`. It is kept deliberately, as
+the correct answer to "is an empty set covered?" for any future caller — but the
+*behaviour* an operator sees is now guaranteed by the branch above it. Do not delete
+either one on the grounds that the other exists.
+
+#### Steps 2 and 3 — NOT YET RUN
+
+These reach the two verdicts R12 rewrote that step 1 did not touch. Both need a state
+where UniFi's fwmark rule for the tunnel is *withdrawn*, which is what UniFi does when a
+VPN client is disabled in the UI.
+
+**Step 2 — the "nothing is marking" path.** Low risk, brief.
+
+```bash
+wg show wgsrv1 latest-handshakes    # confirm nobody is connected FIRST
+./vpn-pbr.sh clear && ./vpn-pbr.sh status && ./vpn-pbr.sh apply
+```
+
+**Step 3 — the REFUSED / MISMATCH verdicts.** Disable the outbound client in the UniFi UI
+while the rules are cleared, then read `status`. Expect it to say the traffic is
+**unmarked and leaving by the WAN — a leak, not a drop**. Before R12 this state announced
+"traffic is being DROPPED ... not being routed anywhere", i.e. failing closed, over a live
+leak.
+
+**What this costs while it is in effect, so the decision is made with the price known:**
+anything routed through the tunnel loses its route, and with our rules cleared any
+connected WireGuard client exits via the WAN unprotected. Harmless if you are at home with
+nobody dialled in — which is what the `latest-handshakes` check is for. Re-enable the
+client and run `apply` afterwards.
 
 ### Mixed A/B slots are expected, not a fault
 
