@@ -1826,11 +1826,91 @@ guard_installed() {
 # your home address" ten lines above its own counters, which showed the hooked guard
 # passing 2.65 million packets. A config file states intent; the FORWARD chain states
 # fact, and when intent is missing the fact is the only thing left worth printing.
-guarded_ifaces() {                   # -> space-separated interface list, from live rules
-    snap_of 4 filter | awk -v jump="-j ${FWD_CHAIN}_" '
-        $1 == "-A" && $2 == "FORWARD" && index($0, jump) {
-            for (i = 3; i < NF; i++) if ($i == "-i") { print $(i+1); break }
-        }' | sort -u | tr '\n' ' '
+# WALKS IN ORDER, AND CHECKS THE CHAIN ACTUALLY DROPS. Both were missing.
+#
+# The first version of this function was a presence grep: it collected every
+# `-A FORWARD ... -j VPNPBR_FWD_*` line and read its `-i`. That answers "is the jump
+# THERE", and the comment above guard_installed() calls the difference between that and
+# "is the jump REACHED" the worst defect this project has had. The caller then upgraded
+# the answer to "so traffic on those interfaces is still failing CLOSED" — a
+# certification, from evidence that cannot support one. Two ways it was wrong, both
+# reproduced:
+#
+#   DISPLACED — UniFi reprovisions, inserts its own rule at FORWARD position 1, and our
+#   jump slides to position 2 below something that ACCEPTs. Not one packet reaches the
+#   guard, and the grep still finds the line.
+#
+#   FLUSHED — the jump is in place but VPNPBR_FWD_A is empty (one refused iptables
+#   command mid-sync leaves flush-done, refill-not-done). The packet enters the chain and
+#   falls straight through it.
+#
+# So this now stops at the first foreign rule, exactly as guard_installed() does, and
+# additionally requires the target chain to contain a DROP. It returns the interfaces
+# whose traffic is genuinely being dropped — nothing more.
+#
+# A jump with NO `-i` match is a catch-all: it guards every interface, so it is reported
+# as `(all-interfaces)` rather than skipped. Skipping it made an interface-less guard —
+# which an older release could install with an empty WGSRV — read as "no guard is
+# installed ... in the clear", the same false alarm in a different disguise.
+guarded_ifaces() {                   # -> interfaces whose traffic is ACTUALLY dropped
+    local snap line found=""
+    snap=$(snap_of 4 filter) || return 0        # unreadable: claim nothing
+    while IFS= read -r line; do
+        case "$line" in
+            *"-j ${FWD_CHAIN}_"*)
+                # Which slot does this jump target, and does that chain actually drop?
+                local tgt
+                tgt=${line##*-j }
+                tgt=${tgt%% *}
+                # SCOPED TO THAT CHAIN. `case $snap in *"-A $tgt "*"-j DROP"*)`
+                # matched a DROP ANYWHERE later in the dump — UniFi's own, or the
+                # IPv6 guard's — so a toothless chain passed whenever any other
+                # chain dropped anything.
+                case $(printf '%s\n' "$snap" |
+                       awk -v c="$tgt" '$1 == "-A" && $2 == c && /-j DROP/ { f = 1 }
+                                        END { print f + 0 }') in
+                    1) ;;
+                    *) continue ;;                       # hooked but toothless
+                esac
+                case "$line" in
+                    *" -i "*)
+                        # Parameter expansion, not a word loop with a carried `prev`:
+                        # the loop version leaked `prev` between iterations, so the
+                        # second jump in a two-server config read the first one's field.
+                        local rest
+                        rest=${line#*-i }
+                        found="$found ${rest%% *}" ;;
+                    *)  found="$found (all-interfaces)" ;;
+                esac ;;
+            *"--comment $TAG"*) continue ;;              # one of ours; keep walking
+            *)  break ;;                                 # a foreign rule runs first: stop
+        esac
+    done <<<"$(printf '%s\n' "$snap" | awk '$1 == "-A" && $2 == "FORWARD"')"
+    # PRINT NOTHING WHEN NOTHING IS GUARDED, with an explicit test rather than
+    # trusting the pipeline to yield an empty string. `printf '%s\\n'` with NO
+    # arguments prints one newline, which `tr` turns into a single SPACE — so the
+    # unguarded case returned " ", every caller's `[ -n "$(guarded_ifaces)" ]` was
+    # true, and status certified a leak guard on a gateway with NO rules installed
+    # at all. Same empty-list-renders-as-whitespace defect as round 12's `"  "`
+    # comparison, made again inside the fix for it. Test the accumulator, not its
+    # rendering.
+    [ -z "${found// /}" ] && return 0
+    printf '%s' "$(printf '%s\n' $found | sort -u | tr '\n' ' ')"
+}
+
+# THE ONE PLACE THAT ANSWERS "leak, or drop?"
+#
+# Round 14 taught this branch by branch and the lesson kept not generalising: the MISMATCH
+# arm learned to consult the guard while its neighbours — the "nothing is marking" arms —
+# went on asserting "in the clear" from no evidence at all, and a third arm decided it
+# from $KILLSWITCH, which is the config's INTENT and not the firewall's state. A config
+# saying KILLSWITCH=1 over a wiped firewall is the exact case the guard exists for.
+#
+# So there is now one predicate, and every verdict calls it. Unmarked traffic bound for
+# the internet is dropped if and only if a guard chain is REACHED and holds a DROP, which
+# is precisely what guarded_ifaces() reports. Returns 0 = the traffic is being dropped.
+traffic_fails_closed() {
+    [ -n "$(guarded_ifaces)" ] && [ "${SNAP_UNREADABLE:-0}" != 1 ]
 }
 
 guard_spec() {                       # IPv4 leak guard
@@ -3584,11 +3664,29 @@ cmd_status() {
             # certify" is not "there is no guard", and the difference is the whole
             # lesson this file keeps relearning in both directions.
             local gi; gi=$(guarded_ifaces)
+            # NO REPAIR IS COMING, whatever `degraded` happens to say. An empty WGSRV
+            # is refused on every pass, so the watchdog can retry for ever and never
+            # succeed; a stale degraded=0 (written by the last apply that DID work) let
+            # the enclosing branch promise a repair within 30s. State the truth here,
+            # after that promise, so the last word is the accurate one.
+            echo "  The watchdog cannot repair this: it refuses every pass while WGSRV is empty."
             echo "  WGSRV is empty, so this command cannot say what SHOULD be guarded."
+            # THREE OUTCOMES, because "no interface is being dropped" has two very
+            # different causes and only one of them means the guard is absent. A guard
+            # that is installed but DISPLACED (a foreign rule reached first) or FLUSHED
+            # (its chain holds no DROP) protects nothing — but telling the operator "no
+            # guard is installed" sends them to run `apply` when the actual problem is
+            # that something else is winning the race in FORWARD, which is worth
+            # different words and a different check.
             if [ -n "${gi// /}" ]; then
                 echo "  What IS guarded, read from the live FORWARD chain: $gi"
                 echo "  Those rules are still in force — the refusal above removed nothing,"
                 echo "  so traffic on those interfaces is still failing CLOSED."
+            elif [[ "$(snap_of 4 filter)" == *"-j ${FWD_CHAIN}_"* ]]; then
+                echo "  A leak guard IS installed but it is NOT being reached: either a"
+                echo "  foreign rule runs before it in FORWARD, or its chain holds no DROP."
+                echo "  Traffic from your VPN clients is NOT protected — it leaves by the"
+                echo "  normal WAN, in the clear. Check: iptables -t filter -S FORWARD"
             else
                 echo "  And no guard is installed for any interface, so traffic from your"
                 echo "  VPN clients leaves by the normal WAN, in the clear."
@@ -3600,7 +3698,14 @@ cmd_status() {
             # reader can act on half of, and it is also the shape that let an earlier
             # round ship an assertion which passed against broken output because each
             # half matched separately.
-            echo "  Fix: set WGSRV in $CONF (e.g. WGSRV=\"wgsrv1\"), THEN run: vpn-pbr apply"
+            if [ "$KILLSWITCH" = 0 ]; then
+                # `apply` with KILLSWITCH=0 installs NO guard, so "set WGSRV then apply"
+                # would clear the refusal and still leave the traffic unprotected. A
+                # remedy has to remove the exposure it was printed under.
+                echo "  Fix: set WGSRV in $CONF (e.g. WGSRV=\"wgsrv1\") AND KILLSWITCH=1 (it is 0, so apply installs no guard), THEN run: vpn-pbr apply"
+            else
+                echo "  Fix: set WGSRV in $CONF (e.g. WGSRV=\"wgsrv1\"), THEN run: vpn-pbr apply"
+            fi
         elif guard_installed; then
             echo "  The leak guard IS installed, so traffic is failing CLOSED (dropped)"
             echo "  rather than escaping to the WAN while this persists."
@@ -3710,6 +3815,18 @@ cmd_status() {
         # success — the same false-absence claim its IPv4 sibling was rewritten to stop
         # making, three lines above it.
         [ "${SNAP_UNREADABLE:-0}" = 1 ] || echo "  ($FWD6_CHAIN not installed — there is no IPv6 leak guard)"
+    elif [ "$BLOCK_IPV6" = 1 ]; then
+        # THE SILENT CELL. Tools present, so the "no usable ip6tables" arm does not fire;
+        # have_ip6() false because the v6 table could not be READ this pass, so its arm
+        # does not fire either. The result was HEALTHY with no IPv6 guard installed and
+        # not one word about IPv6 anywhere on the screen — an operator asking for
+        # BLOCK_IPV6=1 was told everything matched while nothing guarded IPv6 at all.
+        # healthy() is satisfied because an unreadable v6 table drops the v6 guard out of
+        # the DESIRED set too, so intent and reality agree on a configuration the
+        # operator never asked for.
+        echo "  (BLOCK_IPV6=1, but this gateway's IPv6 firewall could not be read, so no"
+        echo "   IPv6 guard is installed and this command cannot say whether one is needed."
+        echo "   Re-run in a few seconds; if it persists, check: ip6tables -t filter -S)"
     fi
     iptables -t nat -n -L POSTROUTING -v 2>/dev/null | grep -E "$TAG" | sed 's/^/  /'   # READ-ONLY PROBE
 
@@ -3832,8 +3949,16 @@ cmd_status() {
                 printf '  determined (the firewall could not be read) — re-run in a few seconds.\n'
             else
                 printf '  mark looks like — but nothing is marking, so no traffic of yours\n'
-                printf '  carries it. Your traffic is UNMARKED and is following the ordinary\n'
-                printf '  WAN route, in the clear. This is a leak, not a drop.\n'
+                printf '  carries it. Your traffic is UNMARKED.\n'
+                # "in the clear" is a claim about the GUARD, so ask the guard. Unmarked
+                # internet-bound traffic is dropped whenever a guard chain is reached.
+                if traffic_fails_closed; then
+                    printf '  The leak guard is still reached, so that traffic is DROPPED, not\n'
+                    printf '  leaked — you are failing CLOSED with nothing being steered.\n'
+                else
+                    printf '  Nothing is dropping it either, so it is following the ordinary WAN\n'
+                    printf '  route, in the clear. This is a leak, not a drop.\n'
+                fi
             fi
         fi
 
@@ -3862,8 +3987,13 @@ cmd_status() {
                 printf '  firewall could not be read, so whether your traffic carries that mark\n'
                 printf '  is undetermined. Re-run in a few seconds.\n'
             else
-                printf '  NOT OK — nothing is marking, so traffic arriving on %s is UNMARKED\n' "$srv"
-                printf '  and is leaving by the ordinary WAN route, in the clear. Run `apply`.\n'
+                if traffic_fails_closed; then
+                    printf '  NOT OK — nothing is marking, so traffic arriving on %s is UNMARKED;\n' "$srv"
+                    printf '  the leak guard is DROPPING it rather than letting it out. Run `apply`.\n'
+                else
+                    printf '  NOT OK — nothing is marking, so traffic arriving on %s is UNMARKED\n' "$srv"
+                    printf '  and is leaving by the ordinary WAN route, in the clear. Run `apply`.\n'
+                fi
             fi
             printf "  (The output-path line above describes the gateway's OWN traffic and\n"
             printf '  does not speak for your VPN clients.)\n'
@@ -3921,18 +4051,40 @@ cmd_status() {
                 # no warning.
                 printf '  MISMATCH — marked %s traffic is NOT routed out %s; UniFi is\n' "$which" "$VPN_IFACE"
                 printf '  sending it somewhere else.\n'
-                if [ "$KILLSWITCH" = 0 ]; then
-                    printf '  KILLSWITCH=0, so nothing is stopping it: this IS a leak, in the clear, from your own address.\n'
-                elif guard_installed; then
-                    printf '  The leak guard IS installed, so those packets are being DROPPED\n'
+                # THE GUARD LIVES IN FORWARD, SO IT ONLY SPEAKS FOR FORWARDED TRAFFIC.
+                # When the forwarded probe could not run, `$which` is
+                # "locally-generated" and this verdict describes the GATEWAY'S OWN
+                # traffic, which takes the OUTPUT path and never traverses FORWARD. Both
+                # "failing closed" and "this is a leak" were being printed about packets
+                # the guard cannot see either way.
+                if [ "$which" != forwarded ]; then
+                    printf '  That is the gateway%s OWN traffic, which does not pass through\n' "'s"
+                    printf '  FORWARD, so the leak guard neither drops nor protects it. It says\n'
+                    printf '  nothing about your VPN clients — see the note above about probing\n'
+                    printf '  the forwarded path.\n'
+                # NOT `[ "$KILLSWITCH" = 0 ]`. That is the config's INTENT; the question
+                # is what the FIREWALL does. A config reading KILLSWITCH=1 over a wiped
+                # or displaced guard is exactly the state the guard exists for, and
+                # deciding from the config called such a gateway protected. Round 14
+                # fixed this branch by consulting guard_installed(), which still only
+                # asks whether the jump is PRESENT — traffic_fails_closed() asks whether
+                # it is REACHED and whether the chain drops.
+                elif traffic_fails_closed; then
+                    printf '  The leak guard is reached, so those packets are being DROPPED\n'
                     printf '  rather than escaping — you are failing CLOSED, not leaking. Your\n'
                     printf '  traffic is not reaching the internet at all until this is fixed.\n'
                     printf '  Check that %s is up and that UniFi still has a routing policy\n' "$VPN_IFACE"
                     printf '  for it (a pinned MARK_OVERRIDE that no longer matches does this).\n'
+                elif [ "${SNAP_UNREADABLE:-0}" = 1 ]; then
+                    printf '  Whether the leak guard is stopping them could not be determined\n'
+                    printf '  (the firewall could not be read) — re-run in a few seconds.\n'
                 else
-                    printf '  The leak guard is NOT installed, so nothing is stopping them:\n'
-                    printf '  this IS a leak, in the clear, from your own address.\n'
-                    printf '  Run: vpn-pbr apply\n'
+                    printf '  Nothing is stopping them: this IS a leak, in the clear, from your own address.\n'
+                    if [ "$KILLSWITCH" = 0 ]; then
+                        printf '  KILLSWITCH=0 in %s, so no guard is installed by design.\n' "$CONF"
+                    else
+                        printf '  Run: vpn-pbr apply\n'
+                    fi
                 fi
             elif [ "${SNAP_UNREADABLE:-0}" = 1 ]; then
                 printf '  MISMATCH — UniFi would not route a marked %s packet out %s.\n' "$which" "$VPN_IFACE"
@@ -3940,8 +4092,14 @@ cmd_status() {
                 printf '  could not be read) — re-run in a few seconds.\n'
             else
                 printf '  MISMATCH — UniFi would not route a marked %s packet out %s, and\n' "$which" "$VPN_IFACE"
-                printf '  nothing is marking either. Your traffic is UNMARKED and is following\n'
-                printf '  the ordinary WAN route, in the clear. Run `apply`.\n'
+                printf '  nothing is marking either. Your traffic is UNMARKED.\n'
+                if traffic_fails_closed; then
+                    printf '  The leak guard is still reached, so it is being DROPPED rather than\n'
+                    printf '  leaked. Run `apply` to restore steering.\n'
+                else
+                    printf '  Nothing is dropping it, so it is following the ordinary WAN route,\n'
+                    printf '  in the clear. Run `apply`.\n'
+                fi
             fi
         fi
     else

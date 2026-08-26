@@ -55,7 +55,15 @@ group(){ printf '\n%s== %s%s\n' "$YEL" "$1" "$RST"; }
 # Matched on the process NAME, not with `pgrep -f`: a -f pattern containing
 # "vpn-pbr.sh watch" also matches this script's own command line, so the check would
 # always fire.
-if ps -eo args | grep -q '[v]pn-pbr\.sh watch'; then
+# SCOPED, AND OVERRIDABLE. The first version matched ANY vpn-pbr watchdog anywhere on
+# the host, which makes the suite unrunnable on a gateway that is legitimately running
+# the production watchdog out of /data/vpn-pbr — the one machine where a maintainer most
+# wants to run it. Test orphans never live there: they run out of a checkout or a temp
+# copy. So exclude the production path, and provide an explicit escape hatch for the case
+# where the orphan cannot be killed (the reviewer who hit exactly that could not clear it
+# and had to patch their own copy to get a baseline at all).
+if [ "${VPN_PBR_SKIP_ORPHAN_CHECK:-0}" != 1 ] &&
+   ps -eo args | grep '[v]pn-pbr\.sh watch' | grep -qv '^/bin/bash /data/vpn-pbr/'; then
     echo "REFUSING TO RUN: a 'vpn-pbr.sh watch' process is already alive." >&2
     echo "It is almost certainly an orphan from an interrupted run. It polls every 30s," >&2
     echo "and because its stub directory is gone it now calls the REAL iptables." >&2
@@ -64,6 +72,9 @@ if ps -eo args | grep -q '[v]pn-pbr\.sh watch'; then
     echo >&2
     echo "Kill it BY PID (never 'pkill -f vpn-pbr.sh watch' — that pattern matches the" >&2
     echo "shell you type it in), then re-run:  kill <pid>" >&2
+    echo >&2
+    echo "If you cannot kill it, re-run with VPN_PBR_SKIP_ORPHAN_CHECK=1 and treat any" >&2
+    echo "single scattered failure as suspect rather than real." >&2
     exit 2
 fi
 
@@ -3246,6 +3257,186 @@ grep -q 'this IS a leak' <<<"$out"
 check $? "with KILLSWITCH=0 the same mismatch IS named as a leak"
 grep -q 'this IS a leak, in the clear, from your own address' <<<"$out"
 check $? "...on one line, so the claim cannot be half-read or half-asserted"
+teardown
+
+# ---------------------------------------------------------------------------
+group "R15: a guard that is PRESENT is not a guard that is REACHED"
+# guarded_ifaces() was added in R13 to stop status guessing, and it was written as a
+# presence grep — the precise distinction the comment above guard_installed() calls the
+# worst defect this project has had. The caller then upgraded that answer to "so traffic
+# on those interfaces is still failing CLOSED", which is a certification.
+setup
+conf 'WGSRV=wgsrv1' 'VPN_IFACE=wgclt4' 'KILLSWITCH=1' 'BLOCK_IPV6=0'
+run apply
+conf 'WGSRV=""' 'VPN_IFACE=wgclt4' 'KILLSWITCH=1' 'BLOCK_IPV6=0'
+run apply
+out=$(runo status 2>/dev/null)
+grep -q 'What IS guarded, read from the live FORWARD chain:.*wgsrv1' <<<"$out"
+check $? "control: an in-force guard is still reported as guarding wgsrv1"
+grep -q 'still failing CLOSED' <<<"$out"
+check $? "control: ...and reported as failing closed"
+teardown
+# DISPLACED: a foreign rule reaches FORWARD before our jump, so nothing enters the guard.
+setup
+conf 'WGSRV=wgsrv1' 'VPN_IFACE=wgclt4' 'KILLSWITCH=1' 'BLOCK_IPV6=0'
+run apply
+iptables -t filter -I FORWARD 1 -j UBIOS_FORWARD_ACCEPT
+conf 'WGSRV=""' 'VPN_IFACE=wgclt4' 'KILLSWITCH=1' 'BLOCK_IPV6=0'
+run apply
+out=$(runo status 2>/dev/null)
+! grep -q 'still failing CLOSED' <<<"$out"
+check $? "a DISPLACED guard is not certified as failing closed"
+grep -q 'NOT being reached' <<<"$out"
+check $? "...it is reported as installed but not reached"
+grep -q 'in the clear' <<<"$out"
+check $? "...and the exposure is named"
+teardown
+# FLUSHED: the jump is in place but its chain holds no DROP, so the packet falls through.
+setup
+conf 'WGSRV=wgsrv1' 'VPN_IFACE=wgclt4' 'KILLSWITCH=1' 'BLOCK_IPV6=0'
+run apply
+sl=$(db filter | grep -oE 'VPNPBR_FWD_[AB]' | head -1)
+iptables -t filter -F "$sl"
+conf 'WGSRV=""' 'VPN_IFACE=wgclt4' 'KILLSWITCH=1' 'BLOCK_IPV6=0'
+run apply
+out=$(runo status 2>/dev/null)
+! grep -q 'still failing CLOSED' <<<"$out"
+check $? "a FLUSHED guard chain is not certified as failing closed"
+grep -q 'NOT being reached' <<<"$out"
+check $? "...it is reported as installed but not reached"
+teardown
+# TOOTHLESS, with a DROP living further down the dump. This is the case the FLUSHED
+# test above cannot reach, and the reason mutation 20 survived twice.
+#
+# guarded_ifaces() asks "does the chain this jump targets contain a DROP?". The loose
+# form of that question was `case $snap in *"-A $tgt "*"-j DROP"*)`, which matches a
+# DROP anywhere AFTER the target chain's first rule — in any chain at all. For the two
+# forms to disagree, three things must be true at once:
+#
+#   1. the FORWARD jump into the slot chain is present and reached,
+#   2. the slot chain has at least one rule (so "-A <tgt> " appears in the dump) but
+#      no DROP among them, and
+#   3. some OTHER chain's DROP is rendered LATER in the dump than that rule.
+#
+# The FLUSHED test satisfies neither 2 nor 3: an empty chain contributes no "-A" line
+# at all, so the loose pattern fails to match for the same reason the scoped one does,
+# and both forms agree that nothing is guarded. That agreement is why the suite stayed
+# green under the mutation. Point 3 is why the fixture's own foreign DROP is not enough
+# either: iptables-save renders chains in creation order, so a boot-time UniFi chain
+# prints BEFORE ours and cannot satisfy "later in the dump".
+#
+# A half-built guard chain is not hypothetical. apply adds rules one at a time and the
+# DROP is added LAST, so any interruption between the first RETURN and the final DROP
+# leaves exactly this state; and UniFi recreates its own chains on every firewall
+# reload, which is constantly, so its DROPs land after ours in the dump as a matter of
+# routine rather than as an edge case.
+setup
+conf 'WGSRV=wgsrv1' 'VPN_IFACE=wgclt4' 'KILLSWITCH=1' 'BLOCK_IPV6=0'
+run apply
+sl=$(db filter | grep -oE 'VPNPBR_FWD_[AB]' | head -1)
+iptables -t filter -F "$sl"
+iptables -t filter -A "$sl" -j RETURN                  # a rule, but not a DROP
+iptables -t filter -N UBIOS_LATE_DROP                  # UniFi reloading, after us
+iptables -t filter -A UBIOS_LATE_DROP -j DROP
+conf 'WGSRV=""' 'VPN_IFACE=wgclt4' 'KILLSWITCH=1' 'BLOCK_IPV6=0'
+run apply
+out=$(runo status 2>/dev/null)
+! grep -q 'still failing CLOSED' <<<"$out"
+check $? "a TOOTHLESS guard chain is not certified by another chain's DROP"
+grep -q 'NOT being reached' <<<"$out"
+check $? "...it is reported as installed but not reached"
+! grep -q "What IS guarded, read from the live FORWARD chain:.*wgsrv1" <<<"$out"
+check $? "...and wgsrv1 is not listed as guarded"
+teardown
+
+# ---------------------------------------------------------------------------
+group "R15: leak-vs-drop is decided by the firewall everywhere, not just in one arm"
+# R14 taught the MISMATCH arm to consult the guard and its NEIGHBOURS went on asserting
+# "in the clear" from nothing — the same one-arm-of-three mistake R12 made. One predicate
+# now answers the question, and every verdict calls it.
+setup
+conf 'WGSRV=wgsrv1' 'VPN_IFACE=wgclt4' 'MARK_OVERRIDE=0x6a0000/0x7e0000' 'UNIFI_FAILCLOSED_BIT=1'
+out=$(IP_HIDE_FWMARK=178.wgclt4 runo status 2>/dev/null)      # nothing installed at all
+grep -q 'This is a leak, not a drop' <<<"$out"
+check $? "with NO guard installed, the refusal arm names a leak"
+! grep -q 'failing CLOSED' <<<"$out"
+check $? "...and does not claim anything is failing closed"
+teardown
+# Same probe answer, but the guard IS installed and reached: it is a drop, not a leak.
+# MARK_OVERRIDE is REQUIRED, not decoration: hiding the tunnel's fwmark rule also breaks
+# mark DISCOVERY, and with no mark the whole steering block short-circuits at "(no mark
+# resolved)" before any verdict runs. That is exactly the method error that made Phase 9
+# step 3b test nothing on real hardware — repeated here while writing the test for it.
+setup
+conf 'WGSRV=wgsrv1' 'VPN_IFACE=wgclt4' 'KILLSWITCH=1' 'BLOCK_IPV6=0' 'MARK_OVERRIDE=0x6a0000/0x7e0000'
+run apply
+out=$(IP_HIDE_FWMARK=178.wgclt4 runo status 2>/dev/null)
+grep -q 'failing CLOSED, not leaking' <<<"$out"
+check $? "with the guard reached, the same mismatch is a DROP"
+! grep -q 'this IS a leak' <<<"$out"
+check $? "...and is not called a leak"
+teardown
+# KILLSWITCH=1 over a DISPLACED guard: the config's intent and the firewall's behaviour
+# disagree, and only the firewall gets a vote.
+#
+# The two tests above cannot tell `traffic_fails_closed` from `[ "$KILLSWITCH" != 0 ]`.
+# The first installs a working guard with KILLSWITCH=1, where both answer "closed"; the
+# second sets KILLSWITCH=0 and installs nothing, where both answer "leaking". Reading the
+# config gives the right answer in both, so both stayed green when the predicate was
+# swapped back for the config check — the state that separates them is the one where the
+# config asks for a guard and the guard is not working, which is precisely the state a
+# leak guard exists for and therefore the one worth an assertion.
+setup
+conf 'WGSRV=wgsrv1' 'VPN_IFACE=wgclt4' 'KILLSWITCH=1' 'BLOCK_IPV6=0' 'MARK_OVERRIDE=0x6a0000/0x7e0000'
+run apply
+iptables -t filter -I FORWARD 1 -j UBIOS_FORWARD_ACCEPT    # UniFi jumps the queue
+out=$(IP_HIDE_FWMARK=178.wgclt4 runo status 2>/dev/null)
+grep -q 'this IS a leak' <<<"$out"
+check $? "KILLSWITCH=1 over a displaced guard is still called a leak"
+! grep -q 'failing CLOSED, not leaking' <<<"$out"
+check $? "...and the config's intent does not earn a fail-closed claim"
+teardown
+
+# ---------------------------------------------------------------------------
+group "R15: three smaller claims that were made without evidence"
+# The FORWARD guard only speaks for FORWARDED traffic. When the forwarded probe cannot
+# run, the verdict describes the GATEWAY'S OWN traffic, which takes OUTPUT and never
+# traverses FORWARD — so neither "failing closed" nor "this is a leak" applies to it.
+setup
+conf 'WGSRV=wgclt9' 'VPN_IFACE=wgclt4' 'MARK_OVERRIDE=0x6a0000/0x7e0000'   # wgclt9 has no address
+run apply
+out=$(IP_HIDE_FWMARK=178.wgclt4 runo status 2>/dev/null)
+grep -q 'locally-generated' <<<"$out"
+check $? "control: the probe fell back to the output path"
+grep -q 'does not pass through' <<<"$out"
+check $? "the locally-generated verdict says the guard cannot speak for it"
+! grep -q 'failing CLOSED, not leaking' <<<"$out"
+check $? "...and makes no fail-closed claim about the gateway's own traffic"
+teardown
+# A remedy must remove the exposure it was printed under. With KILLSWITCH=0, "set WGSRV
+# then apply" clears the refusal and still installs no guard.
+setup
+conf 'WGSRV=""' 'VPN_IFACE=wgclt4' 'KILLSWITCH=0'
+run apply
+out=$(runo status 2>/dev/null)
+grep -q 'KILLSWITCH=1' <<<"$out"
+check $? "with KILLSWITCH=0 the remedy also names the setting that installs the guard"
+teardown
+# An empty WGSRV is refused on every pass, so no watchdog repair can ever arrive.
+setup
+conf 'WGSRV=""' 'VPN_IFACE=wgclt4' 'KILLSWITCH=1'
+run apply
+out=$(runo status 2>/dev/null)
+grep -q 'cannot repair this' <<<"$out"
+check $? "status says plainly that the watchdog cannot repair an empty WGSRV"
+teardown
+# BLOCK_IPV6=1, tools present, v6 table unreadable: no guard installed and — until now —
+# not one word about IPv6 on the screen, under a HEALTHY verdict.
+setup
+conf 'WGSRV=wgsrv1' 'VPN_IFACE=wgclt4' 'BLOCK_IPV6=1' 'KILLSWITCH=1'
+out=$(STUB_SAVE_FAIL6=1 runo status 2>/dev/null)
+grep -qi 'ipv6' <<<"$out"
+check $? "an unreadable IPv6 firewall is mentioned rather than passed over in silence"
 teardown
 
 printf '\n%s\n' "-----------------------------------------"

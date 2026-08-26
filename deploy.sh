@@ -226,7 +226,9 @@ elif [ "$RESTART_RC" = 0 ]; then
     cat <<EOF
 
 ==> deployed, and the running watchdog was RESTARTED onto the new code.
-    Your firewall rules have just been rebuilt by it — this was not a no-op.
+    It has re-checked your firewall. If the new code wants the same rules, that
+    check emits nothing and your traffic was never interrupted; if it wants
+    different ones, they are in place now. Either way this was not just a copy.
 EOF
     cat <<EOF
 

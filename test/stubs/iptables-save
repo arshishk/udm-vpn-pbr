@@ -58,7 +58,29 @@ printf '*%s\n' "$tbl"
 # that whole code path untestable — the tests could not tell a deleted chain from one
 # that was never created.
 case "$tbl" in
-    filter) printf ':INPUT ACCEPT [0:0]\n:FORWARD ACCEPT [0:0]\n:OUTPUT ACCEPT [0:0]\n' ;;
+    # A FOREIGN DROP, in a chain of UniFi's that is NOT one we walk.
+    #
+    # A real UDM SE filter table is full of `-j DROP` rules. This fixture used to contain
+    # exactly one — our own guard's — which is unrealistic, and unrealistic in a way that
+    # mattered: guarded_ifaces() asks "does the chain this jump targets contain a DROP?",
+    # and the wrong way to ask that (`case $snap in *"-A $tgt "*"-j DROP"*`) matches a
+    # DROP in ANY chain rendered later in the dump. With only one DROP in existence the
+    # right and wrong forms of the question can never disagree.
+    #
+    # HONEST LIMIT OF THIS FIXTURE LINE: adding it did NOT make that defect testable, and
+    # a suite run with the loose form still passed 501/501 afterwards. iptables-save
+    # renders chains in creation order, so this boot-time chain prints BEFORE ours, and
+    # the loose pattern only looks for a DROP AFTER the target chain's first rule. The
+    # test that actually kills it therefore creates its own DROP chain after apply has
+    # run (see "a TOOTHLESS guard chain is not certified by another chain's DROP"). This
+    # line stays because the fixture should look like a real firewall, not because it is
+    # load-bearing — believing it was would leave the next reader thinking the case is
+    # covered by the fixture when it is covered by that test.
+    #
+    # It sits in UBIOS_INPUT_DROP, not in FORWARD: the ordering walk in
+    # guard_installed()/guarded_ifaces() stops at the first foreign rule in FORWARD, so
+    # putting it there would change what a dozen existing tests are measuring.
+    filter) printf ':INPUT ACCEPT [0:0]\n:FORWARD ACCEPT [0:0]\n:OUTPUT ACCEPT [0:0]\n:UBIOS_INPUT_DROP - [0:0]\n-A UBIOS_INPUT_DROP -j DROP\n' ;;
     mangle) printf ':PREROUTING ACCEPT [0:0]\n:INPUT ACCEPT [0:0]\n:FORWARD ACCEPT [0:0]\n:OUTPUT ACCEPT [0:0]\n:POSTROUTING ACCEPT [0:0]\n' ;;
     nat)    printf ':PREROUTING ACCEPT [0:0]\n:INPUT ACCEPT [0:0]\n:OUTPUT ACCEPT [0:0]\n:POSTROUTING ACCEPT [0:0]\n' ;;
 esac
