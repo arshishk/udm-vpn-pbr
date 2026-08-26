@@ -2,9 +2,10 @@
 
 ## Read this before you type anything
 
-**Every phase in this document has now been run on the real gateway, and all of them
-passed.** It was written before any of it had run, as a checklist; it is now also a
-record, and each phase says what was observed. Re-run it after a firmware upgrade —
+**Phases 0–8 have all been run on the real gateway and passed. Phase 9 is partly
+outstanding** — its first step has been run (and found a defect, since fixed and
+re-verified); its second and third have not. This document was written before any of it
+had run, as a checklist; it is now also a record, and each phase says what was observed. Re-run it after a firmware upgrade —
 `udm-boot` lives outside `/data` and is the one link in the chain an upgrade removes.
 
 Until 2026-08-16 nothing in this project had ever run on the gateway. Every test ran
@@ -908,7 +909,8 @@ the device printed.
 
 ### Phase 9 — provoking the degraded states
 
-**Status: step 1 RUN and it found a HIGH defect. Steps 2 and 3 NOT YET RUN.**
+**Status: step 1 RUN — it found a HIGH defect, and the fix is now VERIFIED ON THE
+DEVICE (2026-08-25). Steps 2 and 3 NOT YET RUN.**
 
 Steps 2 and 3 exercise the REFUSED and MISMATCH verdicts, which R12 rewrote and which no
 fixture can prove right about a real gateway — the same category as the defect step 1
@@ -992,11 +994,55 @@ the correct answer to "is an empty set covered?" for any future caller — but t
 *behaviour* an operator sees is now guaranteed by the branch above it. Do not delete
 either one on the grounds that the other exists.
 
+**Confirmed on the gateway, 2026-08-25.** The fix was deployed and the same test re-run.
+All three corrections hold, and note that what matters most is what is now *absent*:
+
+```
+inbound server    : <none configured — nothing will be protected>
+...
+WGSRV is empty, so this command cannot say what SHOULD be guarded.
+What IS guarded, read from the live FORWARD chain: wgsrv1
+Those rules are still in force — the refusal above removed nothing,
+so traffic on those interfaces is still failing CLOSED.
+Fix: set WGSRV in /data/vpn-pbr/config (e.g. WGSRV="wgsrv1"), THEN run: vpn-pbr apply
+...
+forwarded (input path): not tested — no inbound interface is
+configured, so there is no traffic of this kind to ask about.
+```
+
+No claim that traffic is leaving in the clear, no invented cause, and a remedy that can
+actually succeed. `guarded_ifaces()` — new code whose awk had only ever parsed fixtures —
+read `wgsrv1` correctly out of a real `iptables-save` dump on its first run against
+hardware. Restoring the config printed `already correct`, so nothing was rebuilt.
+
 #### Steps 2 and 3 — NOT YET RUN
 
 These reach the two verdicts R12 rewrote that step 1 did not touch. Both need a state
 where UniFi's fwmark rule for the tunnel is *withdrawn*, which is what UniFi does when a
 VPN client is disabled in the UI.
+
+**Why these matter more if your outbound tunnel is OpenVPN.** The failure-mode table in
+the README makes a distinction that decides how load-bearing the kill switch is.
+WireGuard is connectionless: when the far end stops answering, the interface stays up and
+its default route stays in the table, so traffic black-holes and *does not leak*. The most
+likely everyday failure is the safe one, and the guard is belt-and-braces.
+
+An OpenVPN client is not like that. When it disconnects the **interface goes down**, its
+route vanishes, and the marked packet falls through UniFi's rule list to the WAN
+catch-all — a real leak, in the clear, from your home address. The only thing in front of
+it is our `FORWARD` DROP.
+
+So on a gateway whose outbound client is OpenVPN (`tunovpnc*`), the kill switch is
+load-bearing rather than defensive, and these two steps test your *most likely* outage
+rather than a contrived one. Two consequences worth acting on:
+
+* `UNIFI_FAILCLOSED_BIT=1` is worth more here than with WireGuard. It puts UniFi's own
+  routing-layer blackhole underneath our DROP, so a leak has to defeat two independent
+  layers instead of one.
+* Our `MASQUERADE` rule becomes load-bearing too. UniFi's blanket
+  `-A UBIOS_POSTROUTING_USER_HOOK -o wgclt+ -j MASQUERADE` matches WireGuard clients
+  only — that wildcard never matches `tunovpnc1`, so nothing else is doing the source
+  translation for you.
 
 **Step 2 — the "nothing is marking" path.** Low risk, brief.
 
