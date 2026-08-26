@@ -32,6 +32,41 @@ bad()  { printf '  %sFAIL%s %s\n' "$RED" "$RST" "$1"; FAIL=$((FAIL+1)); }
 check(){ if [ "$1" = 0 ]; then ok "$2"; else bad "$2"; fi; }
 group(){ printf '\n%s== %s%s\n' "$YEL" "$1" "$RST"; }
 
+# REFUSE TO RUN ALONGSIDE A STRAY WATCHDOG.
+#
+# Two groups in this suite start a real `vpn-pbr watch` loop and kill it afterwards. If
+# a run is interrupted (Ctrl-C, a killed mutation harness, a quota death) that kill never
+# happens, and the watchdog keeps polling every 30 seconds against a $WORK directory
+# teardown has already deleted.
+#
+# That is worse than a wasted process. Its stub directory is gone, so `iptables` no
+# longer resolves to the stub on PATH — it resolves to the REAL /usr/sbin/iptables, and
+# the orphan starts issuing genuine firewall commands on the developer's machine while
+# also competing for CPU with whatever runs next. One such orphan was found alive 28
+# minutes after the run that spawned it.
+#
+# Four single assertions, in four unrelated groups, each failed exactly once during a
+# session when orphans were known to be present, and none of them reproduced across
+# eight clean batch runs afterwards. That is a correlation with a plausible mechanism,
+# not a proven cause — which is precisely why this refuses loudly instead of trying to
+# be clever. A suite whose green runs cannot be trusted proves nothing, and an
+# interfering process must never be allowed to look like a flaky test.
+#
+# Matched on the process NAME, not with `pgrep -f`: a -f pattern containing
+# "vpn-pbr.sh watch" also matches this script's own command line, so the check would
+# always fire.
+if ps -eo args | grep -q '[v]pn-pbr\.sh watch'; then
+    echo "REFUSING TO RUN: a 'vpn-pbr.sh watch' process is already alive." >&2
+    echo "It is almost certainly an orphan from an interrupted run. It polls every 30s," >&2
+    echo "and because its stub directory is gone it now calls the REAL iptables." >&2
+    echo >&2
+    ps -eo pid,etime,args | grep '[v]pn-pbr\.sh watch' >&2
+    echo >&2
+    echo "Kill it BY PID (never 'pkill -f vpn-pbr.sh watch' — that pattern matches the" >&2
+    echo "shell you type it in), then re-run:  kill <pid>" >&2
+    exit 2
+fi
+
 setup() {
     WORK=$(mktemp -d)
     export STUBSTATE="$WORK/stubstate"; mkdir -p "$STUBSTATE"
@@ -2503,8 +2538,16 @@ run apply
 out=$(IP_HIDE_FWMARK=178.wgclt4 runo status 2>/dev/null)
 grep -q 'MISMATCH' <<<"$out"
 check $? "a mark that no longer selects the tunnel produces MISMATCH, not OK"
-grep -q 'this is a leak' <<<"$out"
-check $? "...and says the word 'leak', which is what the operator needs to read"
+# NOT "and says the word leak". That is what this assertion demanded until a real
+# gateway showed the claim was false in this very state: with KILLSWITCH=1 the guard is
+# installed, so the misrouted packets are DROPPED, not leaked — the device's own DROP
+# counter went 51 -> 508 while status called it a leak. The verdict must still be
+# asserted (that is this group's whole point); it must be the TRUE verdict. The
+# genuinely-leaking case is asserted in the R14 group, with KILLSWITCH=0.
+grep -q 'failing CLOSED, not leaking' <<<"$out"
+check $? "...and names the true outcome: dropped, because the guard is installed"
+! grep -q 'this is a leak' <<<"$out"
+check $? "...and does not call a fail-closed state a leak"
 ! grep -q 'OK — a marked' <<<"$out"
 check $? "...and does not also print the OK verdict"
 teardown
@@ -3164,6 +3207,45 @@ grep -q 'no inbound interface is' <<<"$out"
 check $? "the steering probe explains there is nothing to ask about"
 ! grep -q 'forwarded from <none>' <<<"$out"
 check $? "...rather than printing 'forwarded from <none>', which reads as a fault"
+teardown
+
+# ---------------------------------------------------------------------------
+group "R14: 'this is a leak' is a claim about the GUARD, so read the guard"
+# Found on a real gateway with MARK_OVERRIDE pinned and the tunnel disabled — the state
+# the corrected Phase 9 step 3b constructs. status printed "Marking is installed but
+# UniFi is sending it somewhere else; this is a leak" while the counters EIGHT LINES
+# ABOVE showed its own DROP going from 51 to 508 packets. Those were the packets it
+# called a leak. Traffic was failing closed, exactly as designed.
+#
+# Mirror image of the round-13 defect: there status denied a guard that existed, here it
+# denied the protection a guard was actively giving. Both assert an outcome instead of
+# reading the firewall. This direction is the more dangerous of the two, because the
+# obvious reaction to "you are leaking" is KILLSWITCH=0 — which removes the DROP and
+# creates the real leak the message wrongly reported.
+setup
+conf 'WGSRV=wgsrv1' 'VPN_IFACE=wgclt4' 'MARK_OVERRIDE=0x6a0000/0x7e0000' 'KILLSWITCH=1'
+run apply
+out=$(IP_HIDE_FWMARK=178.wgclt4 runo status 2>/dev/null)
+grep -q 'MISMATCH' <<<"$out"
+check $? "control: the routing mismatch is still reported"
+db filter | grep -q 'VPNPBR_FWD'
+check $? "control: the leak guard really is installed in this state"
+! grep -q 'this is a leak' <<<"$out"
+check $? "a mismatch with the guard installed is NOT called a leak"
+grep -q 'failing CLOSED, not leaking' <<<"$out"
+check $? "...it says the packets are being dropped, which is what the guard does"
+grep -q 'not reaching the internet at all' <<<"$out"
+check $? "...and states the actual consequence for the operator"
+teardown
+# With the kill switch off there is genuinely nothing stopping them, and it must say so.
+setup
+conf 'WGSRV=wgsrv1' 'VPN_IFACE=wgclt4' 'MARK_OVERRIDE=0x6a0000/0x7e0000' 'KILLSWITCH=0'
+run apply
+out=$(IP_HIDE_FWMARK=178.wgclt4 runo status 2>/dev/null)
+grep -q 'this IS a leak' <<<"$out"
+check $? "with KILLSWITCH=0 the same mismatch IS named as a leak"
+grep -q 'this IS a leak, in the clear, from your own address' <<<"$out"
+check $? "...on one line, so the claim cannot be half-read or half-asserted"
 teardown
 
 printf '\n%s\n' "-----------------------------------------"

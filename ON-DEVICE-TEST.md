@@ -2,9 +2,10 @@
 
 ## Read this before you type anything
 
-**Phases 0–8 have all been run on the real gateway and passed. Phase 9 is partly
-outstanding** — its first step has been run (and found a defect, since fixed and
-re-verified); its second and third have not. This document was written before any of it
+**Every phase in this document has now been run on the real gateway.** Phase 9 found two
+defects that thirteen rounds of adversarial review had not, and both were in the
+*reporting* layer rather than the firewall logic — the tool telling the operator something
+untrue about a firewall that was behaving correctly. This document was written before any of it
 had run, as a checklist; it is now also a record, and each phase says what was observed. Re-run it after a firmware upgrade —
 `udm-boot` lives outside `/data` and is the one link in the chain an upgrade removes.
 
@@ -18,7 +19,7 @@ Two different bars, and it matters which one you are standing on:
 
 | Bar | What it means | Where we are |
 |---|---|---|
-| **1. The code is correct** | 476 assertions pass; every rule we build parses under `iptables-translate`; thirteen adversarial review rounds, plus seven defects that only running it on the real gateway could find | **Met** |
+| **1. The code is correct** | 484 assertions pass; every rule we build parses under `iptables-translate`; fourteen adversarial review rounds, plus seven defects that only running it on the real gateway could find | **Met** |
 | **2a. The idea works** | A packet from a device outside your network actually leaves via NordVPN | **MET — 2026-08-16.** A phone on cellular, connected to `wgsrv1`, showed a NordVPN exit address while the LAN stayed reachable |
 | **2b. It fails safe** | ...and stops leaving at all when the tunnel drops | **MET — 2026-08-16.** `wgclt4` was disabled with a client connected: 392 packets DROPped, 26 rate-limited log entries, nothing leaked to the WAN, and the watchdog repaired itself when the tunnel returned |
 
@@ -910,8 +911,9 @@ the device printed.
 ### Phase 9 — provoking the degraded states
 
 **Status: step 1 RUN — it found a HIGH defect, and the fix is now VERIFIED ON THE
-DEVICE (2026-08-25). Step 2 and step 3a RUN AND PASSED. Step 3b RAN BUT TESTED
-NOTHING — see below; the REFUSED/MISMATCH verdicts remain unverified on hardware.**
+DEVICE (2026-08-25). Steps 2, 3a and 3b have all now RUN. Step 3b needed correcting
+first — the obvious version of it tests nothing — and the corrected version found a
+fifth defect. Every phase of this document has now been run on the gateway.**
 
 Steps 2 and 3 exercise the REFUSED and MISMATCH verdicts, which R12 rewrote and which no
 fixture can prove right about a real gateway — the same category as the defect step 1
@@ -1016,7 +1018,7 @@ actually succeed. `guarded_ifaces()` — new code whose awk had only ever parsed
 read `wgsrv1` correctly out of a real `iptables-save` dump on its first run against
 hardware. Restoring the config printed `already correct`, so nothing was rebuilt.
 
-#### Steps 2 and 3 — NOT YET RUN
+#### Steps 2 and 3 — the procedure, and what running it found
 
 These reach the two verdicts R12 rewrote that step 1 did not touch. Both need a state
 where UniFi's fwmark rule for the tunnel is *withdrawn*, which is what UniFi does when a
@@ -1103,8 +1105,42 @@ Which branch it lands in depends on what UniFi leaves behind: MISMATCH if the ma
 through to the WAN catch-all, REFUSED if the tunnel's table survives holding only a
 blackhole route. Either one exercises code that fixtures alone have ever tested.
 
-**Status: the round-12 fixes to the REFUSED and MISMATCH verdicts are NOT verified on
-hardware.** Do not record them as verified until the procedure above has run.
+**RUN 2026-08-25, and it found a fifth defect.** Both arms landed on MISMATCH.
+
+*Arm 2 (rules cleared)* was correct in every clause, which closes the round-12 fix on
+hardware:
+
+```
+MISMATCH — UniFi would not route a marked forwarded packet out tunovpnc1, and
+nothing is marking either. Your traffic is UNMARKED and is following
+the ordinary WAN route, in the clear. Run `apply`.
+```
+
+*Arm 1 (rules installed)* was false:
+
+```
+MISMATCH — ... Marking is installed but UniFi is sending it somewhere else; this is a leak.
+```
+
+Eight lines above it, in the same output, its own counters read `LOG 60` and
+`DROP 508` — up from 51 at the start of the window. **Those were the packets it called a
+leak.** Traffic was failing closed, exactly as designed.
+
+That arm was original text: round 12 added the "nothing is marking" and "unreadable"
+arms and left this one asserting an outcome without consulting the guard. It is the
+mirror image of the round-13 defect, five hours later — there `status` denied a guard
+that existed, here it denied the protection a guard was actively providing.
+
+**The direction is what makes it dangerous.** The obvious reaction to being told you are
+leaking is to reach for `KILLSWITCH=0`, which removes the DROP and creates the real leak
+the message wrongly reported. A false warning that provokes a harmful remedy is worse
+than no warning at all.
+
+Fixed in R14: the verdict reads the firewall and says *failing CLOSED, not leaking* when
+the guard is installed, and names a genuine leak only when `KILLSWITCH=0` or the guard is
+actually absent. An existing R9 assertion had been demanding the word "leak" in exactly
+this state for four rounds — a test encoding the defect, which is worth more attention
+than the code fix.
 
 **Step 2 — the "nothing is marking" path.** Low risk, brief.
 

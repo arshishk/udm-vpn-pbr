@@ -3899,8 +3899,41 @@ cmd_status() {
             # when the dump was unreadable, asserted it from a snapshot the same command
             # had just reported it could not read.
             if [ -n "$marking_live" ]; then
-                printf '  MISMATCH — marked %s traffic is NOT routed out %s. Marking is\n' "$which" "$VPN_IFACE"
-                printf '  installed but UniFi is sending it somewhere else; this is a leak.\n'
+                # "THIS IS A LEAK" IS A CLAIM ABOUT THE GUARD, NOT ABOUT THE ROUTE,
+                # and it must therefore be read from the guard. A mark that resolves to
+                # the wrong egress is only a leak if nothing DROPS the packet on its way
+                # out. With the leak guard installed, traffic leaving by any interface
+                # other than VPN_IFACE — and not bound for a bypass network — hits the
+                # DROP, so the outcome is fail-closed, not exposure.
+                #
+                # Observed on a real gateway, 2026-08-25, with MARK_OVERRIDE pinned and
+                # the tunnel disabled: this branch printed "this is a leak" while the
+                # counters eight lines above it showed the DROP going from 51 to 508
+                # packets. Those were the very packets it called a leak. That is the
+                # mirror image of the round-13 defect — there status denied a guard that
+                # existed, here it denied the protection a guard was actively providing —
+                # and both come from asserting an outcome instead of reading the firewall.
+                #
+                # The direction matters: this error is a false ALARM, and the obvious
+                # reaction to being told you are leaking is to reach for KILLSWITCH=0,
+                # which removes the DROP and creates the real leak the message wrongly
+                # reported. A wrong warning that provokes a harmful remedy is worse than
+                # no warning.
+                printf '  MISMATCH — marked %s traffic is NOT routed out %s; UniFi is\n' "$which" "$VPN_IFACE"
+                printf '  sending it somewhere else.\n'
+                if [ "$KILLSWITCH" = 0 ]; then
+                    printf '  KILLSWITCH=0, so nothing is stopping it: this IS a leak, in the clear, from your own address.\n'
+                elif guard_installed; then
+                    printf '  The leak guard IS installed, so those packets are being DROPPED\n'
+                    printf '  rather than escaping — you are failing CLOSED, not leaking. Your\n'
+                    printf '  traffic is not reaching the internet at all until this is fixed.\n'
+                    printf '  Check that %s is up and that UniFi still has a routing policy\n' "$VPN_IFACE"
+                    printf '  for it (a pinned MARK_OVERRIDE that no longer matches does this).\n'
+                else
+                    printf '  The leak guard is NOT installed, so nothing is stopping them:\n'
+                    printf '  this IS a leak, in the clear, from your own address.\n'
+                    printf '  Run: vpn-pbr apply\n'
+                fi
             elif [ "${SNAP_UNREADABLE:-0}" = 1 ]; then
                 printf '  MISMATCH — UniFi would not route a marked %s packet out %s.\n' "$which" "$VPN_IFACE"
                 printf '  Whether anything is marking could not be determined (the firewall\n'
