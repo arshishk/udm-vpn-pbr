@@ -1170,3 +1170,87 @@ other, which is exactly what the Phase 8 displacement repair does — that defec
 entirely in `FORWARD`. Both chains are hooked and both are converged. Do not "fix" this
 by forcing the suffixes to agree: which slot is live is discovered per family, precisely
 so a rebuild of one cannot flush a chain the other is still jumping into.
+
+---
+
+## The R15 build, deployed 2026-08-26
+
+Round 15 rewrote how `status` decides "leak or drop": one predicate,
+`traffic_fails_closed()`, now answers that question everywhere, replacing three rounds of
+teaching individual branches to read the firewall. Like R12 and R13, every change lives
+in the reporting layer — so the redeploy should touch nothing. That is a prediction, and
+predictions are worth more than reassurances because they can fail in public.
+
+**Off-device, before touching the gateway:** the R14→R15 diff was searched for any change
+to a line that emits a command. Two hits, both `echo` strings inside `status` output; no
+command-emitting code changed. Prediction: a zero-mutation redeploy.
+
+**On-device, which is the check that settles it:**
+
+    # already correct for tunovpnc1 (mark 0x6a0000/0x7e0000) — no commands needed
+
+The new code's plan agrees exactly with the rules the old code had installed. The
+prediction held: the redeploy rewrote nothing, and no VPN user's traffic was interrupted
+by it. `status` reported HEALTHY with `degraded=0`.
+
+**Proving the NEW code is the code that is running.** This is not ceremony, and it is the
+step most worth understanding if you are new here. `tar -x` writes a new file, which gets
+a new inode; the running watchdog holds the OLD inode open and will happily keep executing
+the old copy for months while `deploy.sh` prints success and `status` says HEALTHY. Every
+other check on this page would pass while the fix you just shipped is not running. The
+service restart is what closes that gap, and the timestamps are how you confirm it:
+
+    ActiveEnterTimestamp=Wed 2026-08-26 17:10:27 PDT
+
+    17:10:27  Stopping vpn-pbr...
+    17:10:27  vpn-pbr.service: Succeeded.
+    17:10:27  vpn-pbr.service: Consumed 9min 11.800s CPU time.
+    17:10:27  Started vpn-pbr...
+    17:10:27  watchdog starting (interval 30s, servers wgsrv1, target tunovpnc1)
+
+The `ActiveEnterTimestamp` matches the journal's "watchdog starting" line to the second,
+and the CPU-time line is the old instance's epitaph — 9 minutes of CPU over its lifetime,
+now ended. The journal holds the startup lines and nothing else: no repeating warnings,
+so no rebuild loop.
+
+### What the counters say, and one thing they do NOT say
+
+    VPNPBR_PRE_A  rule 6 (MARK)      1660K pkts / 573M
+    VPNPBR_FWD_A  rule 2 (RETURN)    1626K pkts / 571M  -> out tunovpnc1
+    VPNPBR_FWD_A  rule 8 (DROP)          0 pkts
+    POSTROUTING   MASQUERADE         27657 pkts / 5093K -> out tunovpnc1
+
+Read together: 1.66M packets are being marked, and essentially all of them leave via
+`tunovpnc1` on rule 2 rather than reaching the DROP. **A DROP counter of zero is the
+healthy reading here** — it means no packet has needed the leak guard, not that the guard
+is missing. Rule 8's job is to catch what rule 2 fails to route; when the tunnel is up
+there is nothing for it to catch. (Phase 9 step 3a is where that counter was watched
+climbing 51 → 508 with the tunnel deliberately down, which is the proof it works.)
+
+`applies / reapplies` read 13 / 11. The second number is how many times UniFi or a
+reconnect wiped our rules and the watchdog put them back — it is a measure of how hard
+the gateway fights us, not an error count.
+
+Counters do NOT prove the redeploy preserved anything: a rule set that UniFi wiped and the
+watchdog rebuilt starts its counters at zero again, and `reapplies=11` says that has
+happened eleven times. Use the dry-run's "no commands needed" for that claim; the counters
+are evidence about traffic, not about continuity.
+
+### The steering probe now shows the new topology
+
+    forwarded from wgsrv1 (input path): 1.1.1.1 from 192.168.5.2 via 10.100.0.1
+                                        dev tunovpnc1 table 178.tunovpnc1 mark 0x6a0000
+
+The source address is on VLAN 5, the segment inbound VPN users were moved to. The kernel
+is answering about the real post-migration path, not a stale one — which is the useful
+property of asking the kernel rather than reading the config back.
+
+### What this deployment did NOT verify
+
+Every R15 change is about what `status` says in states a healthy gateway is not in:
+a displaced guard, a flushed chain, a toothless chain, an unreadable IPv6 table. A HEALTHY
+gateway cannot exercise any of them, so nothing above is evidence that those verdicts are
+right. That evidence comes from the suite (the R15 groups, plus mutation testing that
+confirms each fix has a test that fails without it) and from Phase 9, where the degraded
+states were provoked deliberately. This deployment establishes only that the working path
+still works — which is exactly what a reporting-layer change should establish, and no more.
